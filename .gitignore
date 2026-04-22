@@ -1,0 +1,13 @@
+# Plugin build artifacts (compiled per-project, not committed)
+plugin/NodeAuthoring/Binaries/
+plugin/NodeAuthoring/Intermediate/
+
+# MCP temp files
+*.pyc
+__pycache__/
+tmp/
+.unreal-mcp/
+
+# Test output
+.pytest_cache/
+*.log

@@ -1,0 +1,160 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Kismet/BlueprintFunctionLibrary.h"
+#include "NodeAuthoringLibrary.generated.h"
+
+class UEdGraph;
+class UK2Node;
+class UK2Node_CallFunction;
+class UK2Node_VariableGet;
+class UK2Node_VariableSet;
+class UK2Node_CustomEvent;
+class UK2Node_Event;
+class UK2Node_InputKey;
+class UK2Node_EnhancedInputAction;
+class UInputAction;
+
+/**
+ * Blueprint-callable graph authoring utilities exposed to Python via MCP.
+ * All methods operate on source graph objects (not compiled class graphs).
+ */
+UCLASS()
+class NODEAUTHORING_API UNodeAuthoringLibrary : public UBlueprintFunctionLibrary
+{
+	GENERATED_BODY()
+
+public:
+	/**
+	 * Add a new node of the given K2Node subclass to a graph.
+	 * Returns the node's UObject name (e.g. "K2Node_IfThenElse_3") on success, empty string on failure.
+	 * Call CompileBlueprint after all edits are done.
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static FString AddNodeToGraph(UEdGraph* Graph, TSubclassOf<UK2Node> NodeClass, int32 X, int32 Y);
+
+	/**
+	 * Connect two pins by node name + pin name within the same graph.
+	 * Triggers schema connection validation — returns true if the connection was made.
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool ConnectGraphPins(
+		UEdGraph* Graph,
+		const FString& FromNodeName, const FString& FromPinName,
+		const FString& ToNodeName,   const FString& ToPinName);
+
+	/**
+	 * Set FunctionReference on a K2Node_CallFunction by member name.
+	 * bSelfContext=true means "call on self"; MemberParent is the class path for non-self calls,
+	 * e.g. "/Script/Engine.Actor".  Pass empty MemberParent with bSelfContext=true for self calls.
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool SetCallFunctionReference(
+		UK2Node_CallFunction* Node,
+		const FString& MemberName,
+		bool bSelfContext,
+		const FString& MemberParent);
+
+	/**
+	 * Set VariableReference on a K2Node_VariableGet or K2Node_VariableSet node.
+	 * VarGuidHex is the 32-hex GUID string from bp_inspect output; pass empty to use name-only lookup.
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool SetVariableReference(
+		UK2Node* Node,
+		const FString& VariableName,
+		const FString& VarGuidHex,
+		bool bSelfContext);
+
+	/**
+	 * Set the name and default pin values on a K2Node_CustomEvent node.
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool SetCustomEventName(UK2Node_CustomEvent* Node, const FString& EventName);
+
+	/**
+	 * Reconstruct a node (rebuilds its pins) after changing its reference.
+	 * Must be called after SetCallFunctionReference / SetVariableReference.
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static void ReconstructNode(UK2Node* Node);
+
+	/**
+	 * Find a node by name within a graph (returns nullptr if not found).
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static UK2Node* FindNodeByName(UEdGraph* Graph, const FString& NodeName);
+
+	/**
+	 * Find a graph by name within a Blueprint (handles EventGraph + function graphs).
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static UEdGraph* FindGraphByName(UBlueprint* Blueprint, const FString& GraphName);
+
+	/**
+	 * Return all node names in a graph, space-separated, for Python enumeration.
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static FString ListNodeNames(UEdGraph* Graph);
+
+	/**
+	 * Set the DefaultValue string on an input pin by name.
+	 * Use this to configure key names (e.g. "E"), numeric defaults, enum values, etc.
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool SetPinDefaultValue(UK2Node* Node, const FString& PinName, const FString& Value);
+
+	/**
+	 * Configure a K2Node_Event to override a parent-class or interface function.
+	 * MemberParent: optional full _C class path — if set, looks up FunctionName there instead of BP's parent class.
+	 * Use for interface event overrides, e.g. '/Game/BPI_Interactable.BPI_Interactable_C'.
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool ConfigureEventNode(UK2Node_Event* Node, FName FunctionName, bool bOverrideParent, const FString& MemberParent = TEXT(""));
+
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool SetInputKeyNode(UK2Node_InputKey* Node, FName KeyName);
+
+	/** Add a node by short C++ class name (e.g. "K2Node_FlipFlop") — no need to know the module path. */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static FString AddNodeByClassName(UEdGraph* Graph, const FString& ClassName, int32 X, int32 Y);
+
+	/** Return the full /Script/Module.Class path of a K2Node subclass by short name, for diagnostics. */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static FString FindK2NodeClassPath(const FString& ClassName);
+
+	/** List all pins on a node as "dir:name" space-separated, e.g. "in:execute out:then". */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static FString ListNodePins(UK2Node* Node);
+
+	/**
+	 * Add an input or output parameter pin to a user-defined function graph.
+	 * PinTypeString: bool|int|int64|float|double|string|name|text|vector|rotator|transform
+	 * bIsInput=true adds to the FunctionEntry (function inputs), false adds to FunctionResult (outputs).
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool AddFunctionPin(UEdGraph* Graph, const FString& PinName, const FString& PinTypeString, bool bIsInput);
+
+	/**
+	 * Implement an interface on a Blueprint.
+	 * InterfaceClassPath: full _C class path, e.g. '/Game/Interactable/BPI_Interactable.BPI_Interactable_C'
+	 * No-ops (returns true) if already implemented.
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool ImplementInterface(UBlueprint* Blueprint, const FString& InterfaceClassPath);
+
+	/** Break the connection between two specific pins. Returns false if the pins aren't connected. */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool DisconnectPins(
+		UEdGraph* Graph,
+		const FString& FromNodeName, const FString& FromPinName,
+		const FString& ToNodeName,   const FString& ToPinName);
+
+	/** Remove a node from a graph, breaking all its connections first. */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool DeleteNode(UEdGraph* Graph, const FString& NodeName);
+
+	/** Set the InputAction reference on a K2Node_EnhancedInputAction node and reconstruct it. */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool ConfigureEnhancedInputActionNode(UK2Node* Node, UInputAction* InputAction);
+};

@@ -1,0 +1,461 @@
+#include "NodeAuthoringLibrary.h"
+
+#include "K2Node.h"
+#include "K2Node_CallFunction.h"
+#include "K2Node_VariableGet.h"
+#include "K2Node_VariableSet.h"
+#include "K2Node_CustomEvent.h"
+#include "K2Node_Event.h"
+#include "K2Node_InputKey.h"
+#include "K2Node_EnhancedInputAction.h"
+#include "InputAction.h"
+#include "K2Node_FunctionEntry.h"
+#include "K2Node_FunctionResult.h"
+#include "EdGraph/EdGraph.h"
+#include "EdGraph/EdGraphSchema.h"
+#include "EdGraphSchema_K2.h"
+#include "Engine/Blueprint.h"
+#include "Kismet2/BlueprintEditorUtils.h"
+#include "ScopedTransaction.h"
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+static UK2Node* FindNode(UEdGraph* Graph, const FString& Name)
+{
+	if (!Graph) return nullptr;
+	for (UEdGraphNode* N : Graph->Nodes)
+	{
+		if (N && N->GetName() == Name)
+		{
+			return Cast<UK2Node>(N);
+		}
+	}
+	return nullptr;
+}
+
+static UEdGraphPin* FindPin(UK2Node* Node, const FString& PinName, EEdGraphPinDirection Dir)
+{
+	if (!Node) return nullptr;
+	for (UEdGraphPin* P : Node->Pins)
+	{
+		if (P && P->PinName.ToString() == PinName)
+		{
+			if (Dir == EGPD_MAX || P->Direction == Dir)
+				return P;
+		}
+	}
+	return nullptr;
+}
+
+// ── Public API ────────────────────────────────────────────────────────────────
+
+FString UNodeAuthoringLibrary::AddNodeToGraph(UEdGraph* Graph, TSubclassOf<UK2Node> NodeClass, int32 X, int32 Y)
+{
+	if (!Graph || !NodeClass)
+		return FString();
+
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "AddNode", "Add Node"));
+	Graph->Modify();
+
+	UK2Node* NewNode = NewObject<UK2Node>(Graph, NodeClass, NAME_None, RF_Transactional);
+	if (!NewNode)
+		return FString();
+
+	NewNode->NodePosX = X;
+	NewNode->NodePosY = Y;
+	Graph->AddNode(NewNode, /*bFromUI=*/false, /*bSelectNewNode=*/false);
+	NewNode->CreateNewGuid();
+	NewNode->PostPlacedNewNode();
+	NewNode->AllocateDefaultPins();
+	NewNode->NodeConnectionListChanged();
+
+	FBlueprintEditorUtils::MarkBlueprintAsModified(FBlueprintEditorUtils::FindBlueprintForGraph(Graph));
+
+	return NewNode->GetName();
+}
+
+bool UNodeAuthoringLibrary::ConnectGraphPins(
+	UEdGraph* Graph,
+	const FString& FromNodeName, const FString& FromPinName,
+	const FString& ToNodeName,   const FString& ToPinName)
+{
+	if (!Graph) return false;
+
+	UK2Node* FromNode = FindNode(Graph, FromNodeName);
+	UK2Node* ToNode   = FindNode(Graph, ToNodeName);
+	if (!FromNode || !ToNode) return false;
+
+	UEdGraphPin* FromPin = FindPin(FromNode, FromPinName, EGPD_Output);
+	UEdGraphPin* ToPin   = FindPin(ToNode,   ToPinName,   EGPD_Input);
+	if (!FromPin || !ToPin) return false;
+
+	const UEdGraphSchema* Schema = Graph->GetSchema();
+	if (!Schema) return false;
+
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "ConnectPins", "Connect Pins"));
+	Graph->Modify();
+	FromNode->Modify();
+	ToNode->Modify();
+
+	const FPinConnectionResponse Resp = Schema->CanCreateConnection(FromPin, ToPin);
+	if (Resp.Response == CONNECT_RESPONSE_DISALLOW)
+		return false;
+
+	Schema->TryCreateConnection(FromPin, ToPin);
+	FBlueprintEditorUtils::MarkBlueprintAsModified(FBlueprintEditorUtils::FindBlueprintForGraph(Graph));
+	return true;
+}
+
+bool UNodeAuthoringLibrary::SetCallFunctionReference(
+	UK2Node_CallFunction* Node,
+	const FString& MemberName,
+	bool bSelfContext,
+	const FString& MemberParent)
+{
+	if (!Node) return false;
+
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "SetFuncRef", "Set Function Reference"));
+	Node->Modify();
+
+	FMemberReference Ref;
+	if (bSelfContext)
+	{
+		Ref.SetSelfMember(*MemberName);
+	}
+	else if (!MemberParent.IsEmpty())
+	{
+		UClass* ParentClass = LoadClass<UObject>(nullptr, *MemberParent);
+		if (ParentClass)
+		{
+			UFunction* Fn = ParentClass->FindFunctionByName(*MemberName);
+			if (Fn)
+				Ref.SetFromField<UFunction>(Fn, /*bIsConsideredSelfContext=*/false);
+			else
+				Ref.SetExternalMember(*MemberName, ParentClass);
+		}
+	}
+	else
+	{
+		Ref.SetSelfMember(*MemberName);
+	}
+
+	Node->FunctionReference = Ref;
+	Node->ReconstructNode();
+
+	FBlueprintEditorUtils::MarkBlueprintAsModified(FBlueprintEditorUtils::FindBlueprintForGraph(Node->GetGraph()));
+	return true;
+}
+
+bool UNodeAuthoringLibrary::SetVariableReference(
+	UK2Node* Node,
+	const FString& VariableName,
+	const FString& VarGuidHex,
+	bool bSelfContext)
+{
+	if (!Node) return false;
+
+	FMemberReference Ref;
+	if (bSelfContext)
+		Ref.SetSelfMember(*VariableName);
+	else
+		Ref.SetExternalMember(*VariableName, UObject::StaticClass());
+
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "SetVarRef", "Set Variable Reference"));
+	Node->Modify();
+
+	if (UK2Node_VariableGet* GetNode = Cast<UK2Node_VariableGet>(Node))
+		GetNode->VariableReference = Ref;
+	else if (UK2Node_VariableSet* SetNode = Cast<UK2Node_VariableSet>(Node))
+		SetNode->VariableReference = Ref;
+	else
+		return false;
+
+	Node->ReconstructNode();
+	FBlueprintEditorUtils::MarkBlueprintAsModified(FBlueprintEditorUtils::FindBlueprintForGraph(Node->GetGraph()));
+	return true;
+}
+
+bool UNodeAuthoringLibrary::SetCustomEventName(UK2Node_CustomEvent* Node, const FString& EventName)
+{
+	if (!Node) return false;
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "SetEventName", "Set Custom Event Name"));
+	Node->Modify();
+	Node->CustomFunctionName = *EventName;
+	Node->ReconstructNode();
+	FBlueprintEditorUtils::MarkBlueprintAsModified(FBlueprintEditorUtils::FindBlueprintForGraph(Node->GetGraph()));
+	return true;
+}
+
+bool UNodeAuthoringLibrary::SetPinDefaultValue(UK2Node* Node, const FString& PinName, const FString& Value)
+{
+	if (!Node) return false;
+	UEdGraphPin* Pin = FindPin(Node, PinName, EGPD_Input);
+	if (!Pin) return false;
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "SetPinDefault", "Set Pin Default"));
+	Node->Modify();
+	Pin->DefaultValue = Value;
+	FBlueprintEditorUtils::MarkBlueprintAsModified(FBlueprintEditorUtils::FindBlueprintForGraph(Node->GetGraph()));
+	return true;
+}
+
+bool UNodeAuthoringLibrary::ConfigureEventNode(UK2Node_Event* Node, FName FunctionName, bool bOverrideParent, const FString& MemberParent)
+{
+	if (!Node) return false;
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "ConfigureEvent", "Configure Event Node"));
+	Node->Modify();
+	UBlueprint* BP = FBlueprintEditorUtils::FindBlueprintForGraph(Node->GetGraph());
+
+	UClass* LookupClass = nullptr;
+	if (!MemberParent.IsEmpty())
+	{
+		LookupClass = LoadObject<UClass>(nullptr, *MemberParent);
+	}
+	if (!LookupClass)
+	{
+		LookupClass = BP ? BP->ParentClass : nullptr;
+	}
+
+	UFunction* Func = LookupClass ? LookupClass->FindFunctionByName(FunctionName) : nullptr;
+	if (Func)
+		Node->EventReference.SetFromField<UFunction>(Func, false);
+	else
+		Node->EventReference.SetExternalMember(FunctionName, LookupClass ? LookupClass : UObject::StaticClass());
+	Node->bOverrideFunction = bOverrideParent;
+	Node->ReconstructNode();
+	if (BP) FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
+	return true;
+}
+
+bool UNodeAuthoringLibrary::SetInputKeyNode(UK2Node_InputKey* Node, FName KeyName)
+{
+	if (!Node) return false;
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "SetInputKey", "Set Input Key"));
+	Node->Modify();
+	Node->InputKey = FKey(KeyName);
+	Node->ReconstructNode();
+	FBlueprintEditorUtils::MarkBlueprintAsModified(FBlueprintEditorUtils::FindBlueprintForGraph(Node->GetGraph()));
+	return true;
+}
+
+void UNodeAuthoringLibrary::ReconstructNode(UK2Node* Node)
+{
+	if (!Node) return;
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "Reconstruct", "Reconstruct Node"));
+	Node->Modify();
+	Node->ReconstructNode();
+}
+
+FString UNodeAuthoringLibrary::FindK2NodeClassPath(const FString& ClassName)
+{
+	for (TObjectIterator<UClass> It; It; ++It)
+	{
+		if (It->GetName() == ClassName && It->IsChildOf(UK2Node::StaticClass()))
+			return It->GetPathName();
+	}
+	return FString();
+}
+
+FString UNodeAuthoringLibrary::AddNodeByClassName(UEdGraph* Graph, const FString& ClassName, int32 X, int32 Y)
+{
+	if (!Graph) return FString();
+	UClass* NodeClass = nullptr;
+	for (TObjectIterator<UClass> It; It; ++It)
+	{
+		if (It->GetName() == ClassName && It->IsChildOf(UK2Node::StaticClass()))
+		{
+			NodeClass = *It;
+			break;
+		}
+	}
+	if (!NodeClass) return FString();
+	return AddNodeToGraph(Graph, NodeClass, X, Y);
+}
+
+FString UNodeAuthoringLibrary::ListNodePins(UK2Node* Node)
+{
+	if (!Node) return FString();
+	TArray<FString> Parts;
+	for (UEdGraphPin* P : Node->Pins)
+	{
+		if (P)
+		{
+			FString Dir = (P->Direction == EGPD_Input) ? TEXT("in") : TEXT("out");
+			Parts.Add(Dir + TEXT(":") + P->PinName.ToString());
+		}
+	}
+	return FString::Join(Parts, TEXT(" "));
+}
+
+UK2Node* UNodeAuthoringLibrary::FindNodeByName(UEdGraph* Graph, const FString& NodeName)
+{
+	return FindNode(Graph, NodeName);
+}
+
+UEdGraph* UNodeAuthoringLibrary::FindGraphByName(UBlueprint* Blueprint, const FString& GraphName)
+{
+	if (!Blueprint) return nullptr;
+	for (UEdGraph* G : Blueprint->UbergraphPages)
+		if (G && G->GetName() == GraphName) return G;
+	for (UEdGraph* G : Blueprint->FunctionGraphs)
+		if (G && G->GetName() == GraphName) return G;
+	for (UEdGraph* G : Blueprint->MacroGraphs)
+		if (G && G->GetName() == GraphName) return G;
+	return nullptr;
+}
+
+FString UNodeAuthoringLibrary::ListNodeNames(UEdGraph* Graph)
+{
+	if (!Graph) return FString();
+	TArray<FString> Names;
+	for (UEdGraphNode* N : Graph->Nodes)
+		if (N) Names.Add(N->GetName());
+	return FString::Join(Names, TEXT(" "));
+}
+
+static FEdGraphPinType PinTypeFromString(const FString& TypeStr)
+{
+	FEdGraphPinType T;
+	if      (TypeStr == "bool")                    { T.PinCategory = UEdGraphSchema_K2::PC_Boolean; }
+	else if (TypeStr == "int")                     { T.PinCategory = UEdGraphSchema_K2::PC_Int; }
+	else if (TypeStr == "int64")                   { T.PinCategory = UEdGraphSchema_K2::PC_Int64; }
+	else if (TypeStr == "float")                   { T.PinCategory = UEdGraphSchema_K2::PC_Real; T.PinSubCategory = UEdGraphSchema_K2::PC_Float; }
+	else if (TypeStr == "double")                  { T.PinCategory = UEdGraphSchema_K2::PC_Real; T.PinSubCategory = UEdGraphSchema_K2::PC_Double; }
+	else if (TypeStr == "string")                  { T.PinCategory = UEdGraphSchema_K2::PC_String; }
+	else if (TypeStr == "name")                    { T.PinCategory = UEdGraphSchema_K2::PC_Name; }
+	else if (TypeStr == "text")                    { T.PinCategory = UEdGraphSchema_K2::PC_Text; }
+	else if (TypeStr == "vector")                  { T.PinCategory = UEdGraphSchema_K2::PC_Struct; T.PinSubCategoryObject = TBaseStructure<FVector>::Get(); }
+	else if (TypeStr == "rotator")                 { T.PinCategory = UEdGraphSchema_K2::PC_Struct; T.PinSubCategoryObject = TBaseStructure<FRotator>::Get(); }
+	else if (TypeStr == "transform")               { T.PinCategory = UEdGraphSchema_K2::PC_Struct; T.PinSubCategoryObject = TBaseStructure<FTransform>::Get(); }
+	else if (TypeStr == "object_ref")              { T.PinCategory = UEdGraphSchema_K2::PC_Object; T.PinSubCategoryObject = UObject::StaticClass(); }
+	else                                           { T.PinCategory = UEdGraphSchema_K2::PC_Boolean; }
+	return T;
+}
+
+bool UNodeAuthoringLibrary::AddFunctionPin(UEdGraph* Graph, const FString& PinName, const FString& PinTypeString, bool bIsInput)
+{
+	if (!Graph) return false;
+
+	FEdGraphPinType PinType = PinTypeFromString(PinTypeString);
+
+	if (bIsInput)
+	{
+		UK2Node_FunctionEntry* Entry = nullptr;
+		for (UEdGraphNode* N : Graph->Nodes)
+		{
+			Entry = Cast<UK2Node_FunctionEntry>(N);
+			if (Entry) break;
+		}
+		if (!Entry) return false;
+
+		const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "AddFuncInputPin", "Add Function Input Pin"));
+		Entry->Modify();
+
+		TSharedPtr<FUserPinInfo> NewPin = MakeShareable(new FUserPinInfo());
+		NewPin->PinName = *PinName;
+		NewPin->PinType = PinType;
+		NewPin->DesiredPinDirection = EGPD_Output; // Entry outputs = function inputs from caller's perspective
+		Entry->UserDefinedPins.Add(NewPin);
+		Entry->ReconstructNode();
+	}
+	else
+	{
+		UK2Node_FunctionResult* Result = nullptr;
+		for (UEdGraphNode* N : Graph->Nodes)
+		{
+			Result = Cast<UK2Node_FunctionResult>(N);
+			if (Result) break;
+		}
+		if (!Result) return false;
+
+		const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "AddFuncOutputPin", "Add Function Output Pin"));
+		Result->Modify();
+
+		TSharedPtr<FUserPinInfo> NewPin = MakeShareable(new FUserPinInfo());
+		NewPin->PinName = *PinName;
+		NewPin->PinType = PinType;
+		NewPin->DesiredPinDirection = EGPD_Input; // Result inputs = function outputs from caller's perspective
+		Result->UserDefinedPins.Add(NewPin);
+		Result->ReconstructNode();
+	}
+
+	FBlueprintEditorUtils::MarkBlueprintAsModified(FBlueprintEditorUtils::FindBlueprintForGraph(Graph));
+	return true;
+}
+
+bool UNodeAuthoringLibrary::DisconnectPins(
+	UEdGraph* Graph,
+	const FString& FromNodeName, const FString& FromPinName,
+	const FString& ToNodeName,   const FString& ToPinName)
+{
+	if (!Graph) return false;
+
+	UK2Node* FromNode = FindNode(Graph, FromNodeName);
+	UK2Node* ToNode   = FindNode(Graph, ToNodeName);
+	if (!FromNode || !ToNode) return false;
+
+	UEdGraphPin* FromPin = FindPin(FromNode, FromPinName, EGPD_Output);
+	UEdGraphPin* ToPin   = FindPin(ToNode,   ToPinName,   EGPD_Input);
+	if (!FromPin || !ToPin) return false;
+
+	const UEdGraphSchema* Schema = Graph->GetSchema();
+	if (!Schema) return false;
+
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "DisconnectPins", "Disconnect Pins"));
+	Graph->Modify();
+	FromNode->Modify();
+	ToNode->Modify();
+
+	Schema->BreakSinglePinLink(FromPin, ToPin);
+	FBlueprintEditorUtils::MarkBlueprintAsModified(FBlueprintEditorUtils::FindBlueprintForGraph(Graph));
+	return true;
+}
+
+bool UNodeAuthoringLibrary::DeleteNode(UEdGraph* Graph, const FString& NodeName)
+{
+	if (!Graph) return false;
+
+	UK2Node* Node = FindNode(Graph, NodeName);
+	if (!Node) return false;
+
+	UBlueprint* BP = FBlueprintEditorUtils::FindBlueprintForGraph(Graph);
+	if (!BP) return false;
+
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "DeleteNode", "Delete Node"));
+	FBlueprintEditorUtils::RemoveNode(BP, Node, /*bDontRecompile=*/true);
+	FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
+	return true;
+}
+
+bool UNodeAuthoringLibrary::ConfigureEnhancedInputActionNode(UK2Node* Node, UInputAction* InputAction)
+{
+	if (!Node || !InputAction) return false;
+	UK2Node_EnhancedInputAction* EIANode = Cast<UK2Node_EnhancedInputAction>(Node);
+	if (!EIANode) return false;
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "ConfigureEIA", "Configure EnhancedInputAction Node"));
+	EIANode->Modify();
+	EIANode->InputAction = InputAction;
+	EIANode->ReconstructNode();
+	FBlueprintEditorUtils::MarkBlueprintAsModified(FBlueprintEditorUtils::FindBlueprintForGraph(EIANode->GetGraph()));
+	return true;
+}
+
+bool UNodeAuthoringLibrary::ImplementInterface(UBlueprint* Blueprint, const FString& InterfaceClassPath)
+{
+	if (!Blueprint) return false;
+
+	// Load the interface _C class to verify it exists and check for duplicates
+	UClass* InterfaceClass = LoadObject<UClass>(nullptr, *InterfaceClassPath);
+	if (!InterfaceClass)
+		return false;
+
+	for (const FBPInterfaceDescription& Desc : Blueprint->ImplementedInterfaces)
+	{
+		if (Desc.Interface && Desc.Interface == InterfaceClass)
+			return true; // already implemented
+	}
+
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "ImplementIface", "Implement Interface"));
+	Blueprint->Modify();
+	FBlueprintEditorUtils::ImplementNewInterface(Blueprint, FName(*InterfaceClassPath));
+	return true;
+}
