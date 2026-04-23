@@ -19,9 +19,9 @@ import datetime
 UNREAL_PORT = 30010
 BASE_URL = f"http://localhost:{UNREAL_PORT}/remote"
 
-_TEMP_DIR = os.environ.get("UNREAL_PROJECT_ROOT") or os.path.join(os.path.expanduser("~"), ".unreal-mcp", "tmp")
-BP_TEMP_SCRIPT = os.path.join(_TEMP_DIR, "Saved", "mcp_temp_script.py")
-BP_TEMP_OUTPUT = os.path.join(_TEMP_DIR, "Saved", "mcp_bp_output.json")
+_PROJECT_ROOT = os.environ.get("UNREAL_PROJECT_ROOT") or os.path.join(os.path.expanduser("~"), ".unreal-mcp", "tmp")
+BP_TEMP_SCRIPT = os.path.join(_PROJECT_ROOT, "Saved", "mcp_temp_script.py")
+BP_TEMP_OUTPUT = os.path.join(_PROJECT_ROOT, "Saved", "mcp_bp_output.json")
 BP_TEMP_OUTPUT_FWD = BP_TEMP_OUTPUT.replace("\\", "/")
 
 
@@ -1454,6 +1454,9 @@ except Exception:
 try:
     if operation == "create_bp":
         existing = unreal.load_asset(asset_path)
+        if not existing:
+            _an = asset_path.split('/')[-1]
+            existing = unreal.find_object(None, asset_path + '.' + _an)
         if existing:
             result["success"] = True
             result["details"] = "Blueprint already exists at " + asset_path
@@ -1465,6 +1468,7 @@ try:
             else:
                 new_bp = unreal.BlueprintEditorLibrary.create_blueprint_asset_with_parent(asset_path, parent_cls)
                 if new_bp:
+                    unreal.EditorAssetLibrary.save_loaded_asset(new_bp)
                     result["success"] = True
                     result["details"] = "Blueprint created at " + asset_path
                 else:
@@ -1521,8 +1525,31 @@ try:
             else:
                 result["error"] = "create_asset returned None for InputMappingContext"
 
+    elif operation == "delete_asset":
+        _deleted = False
+        try:
+            _deleted = bool(unreal.EditorAssetLibrary.delete_asset(asset_path))
+        except Exception:
+            pass
+        # Also delete autosave files so the UPackage is released by the autosave system.
+        _parts = [p for p in asset_path.split('/') if p]
+        _an = _parts[-1]
+        _proj_dir = unreal.SystemLibrary.get_project_directory()
+        _autosave_dir = _proj_dir + 'Saved/Autosaves/' + '/'.join(_parts[:-1]) + '/'
+        import glob as _g, os as _os
+        for _af in _g.glob(_autosave_dir + _an + '_Auto*.uasset'):
+            try:
+                _os.remove(_af)
+            except Exception:
+                pass
+        result["success"] = True
+        result["details"] = ("Deleted: " if _deleted else "Not found (nothing to delete): ") + asset_path
+
     else:
         bp = unreal.load_asset(asset_path)
+        if not bp:
+            _an = asset_path.split('/')[-1]
+            bp = unreal.find_object(None, asset_path + '.' + _an)
         if not bp:
             result["error"] = "Could not load: " + asset_path
 
@@ -2992,7 +3019,7 @@ TOOLS = {
         "inputSchema": {"type": "object", "properties": {
             "asset_path": {"type": "string"},
             "operation_type": {"type": "string", "enum": [
-                "create_bp", "create_bpi", "create_ia", "create_imc",
+                "create_bp", "create_bpi", "create_ia", "create_imc", "delete_asset",
                 "add_function", "remove_function", "rename_function",
                 "add_variable", "set_variable_flags", "reparent", "remove_unused",
                 "list_components", "add_component", "add_comment", "compile", "compile_and_check",

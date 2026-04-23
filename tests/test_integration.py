@@ -1,14 +1,16 @@
 """
 Integration tests for unreal-mcp.
 
-Requires a running Unreal Editor (port 30010) with:
+Requires a DEDICATED TEST Unreal Editor instance with:
 - Python Script Plugin enabled
-- Remote Control API enabled
+- Remote Control API enabled (default port or UNREAL_TEST_PORT env var, default 30011)
 - NodeAuthoring plugin compiled and loaded
 - A level open
+- Content/.mcp_test_ok marker file present (guards against running on the main project)
 
 Run:
     python -m pytest tests/test_integration.py -v
+    UNREAL_TEST_PORT=30011 python -m pytest tests/test_integration.py -v
 
 Each test is independent: creates a scratch BP, exercises ops, cleans up.
 The scratch BP path is /Game/MCP_IntegrationTest — deleted after each test.
@@ -25,19 +27,91 @@ import urllib.error
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 import unreal_mcp
 
-TEST_BP = "/Game/MCP_IntegrationTest"
-UNREAL_PORT = 30010
+# ── port: default 30011 so tests never accidentally hit the main project on 30010
+_TEST_PORT = int(os.environ.get("UNREAL_TEST_PORT", "30011"))
+unreal_mcp.UNREAL_PORT = _TEST_PORT
+unreal_mcp.BASE_URL = f"http://localhost:{_TEST_PORT}/remote"
+
+# Use a PID-based asset name so each pytest run gets a fresh path.
+# Stale packages from previous runs are at different paths and never conflict.
+TEST_BP = f"/Game/MCP_IntTest_{os.getpid()}"
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 def _is_editor_running() -> bool:
     try:
-        url = f"http://localhost:{UNREAL_PORT}/remote/info"
+        url = f"http://localhost:{_TEST_PORT}/remote/info"
         with urllib.request.urlopen(url, timeout=2):
             return True
     except Exception:
         return False
+
+
+def _has_test_marker() -> bool:
+    """True only when the editor on _TEST_PORT has Content/.mcp_test_ok present.
+
+    This prevents tests from accidentally running against the main project.
+    Create the marker once in your test project:
+        touch "<TestProject>/Content/.mcp_test_ok"
+    """
+    try:
+        script = (
+            "import unreal, json, os\n"
+            "_out = r'" + unreal_mcp.BP_TEMP_OUTPUT_FWD + "'\n"
+            "_cd = unreal.SystemLibrary.get_project_content_directory()\n"
+            "_ok = os.path.isfile(os.path.join(_cd, '.mcp_test_ok'))\n"
+            "open(_out, 'w').write(json.dumps({'content_dir': _cd, 'marker_ok': _ok}))\n"
+        )
+        unreal_mcp.execute_unreal_python(script)
+        data = unreal_mcp.read_bp_output()
+        if data and data.get("marker_ok"):
+            return True
+        if data:
+            print(
+                f"\n[test guard] .mcp_test_ok not found in: {data.get('content_dir', '?')}\n"
+                "  Create it to allow tests on this project:\n"
+                f"    touch \"{data.get('content_dir', '<ContentDir>')}/.mcp_test_ok\""
+            )
+    except Exception as e:
+        print(f"\n[test guard] marker check failed: {e}")
+    return False
+
+
+_EDITOR_OK = _is_editor_running()
+_MARKER_OK = _EDITOR_OK and _has_test_marker()
+
+
+def _cleanup_old_test_bps():
+    """Delete any MCP_IntTest_* assets left over from previous runs."""
+    if not _MARKER_OK:
+        return
+    try:
+        script = (
+            "import unreal, json, re\n"
+            "_out = r'" + unreal_mcp.BP_TEMP_OUTPUT_FWD + "'\n"
+            "_ar = unreal.AssetRegistryHelpers.get_asset_registry()\n"
+            "_all = _ar.get_assets(unreal.ARFilter()) or []\n"
+            "_deleted = []\n"
+            "for _a in _all:\n"
+            "    _n = str(_a.asset_name)\n"
+            "    if re.match(r'MCP_IntTest_', _n):\n"
+            "        unreal.EditorAssetLibrary.delete_asset(str(_a.object_path).split('.')[0])\n"
+            "        _deleted.append(_n)\n"
+            "open(_out, 'w').write(json.dumps({'deleted': _deleted}))\n"
+        )
+        unreal_mcp.execute_unreal_python(script)
+    except Exception:
+        pass
+
+
+if _MARKER_OK:
+    _cleanup_old_test_bps()
+_SKIP_REASON = (
+    f"Unreal test project not reachable on port {_TEST_PORT}"
+    if not _EDITOR_OK
+    else f"Content/.mcp_test_ok missing — open a test project on port {_TEST_PORT}"
+)
 
 
 def _call(tool_name: str, **kwargs):
@@ -90,15 +164,13 @@ def _inspect() -> dict:
 
 
 def _delete_test_bp():
+    """Delete the test BP without requiring it to be loadable first."""
     unreal_mcp.handle_message({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "bp_write_node", "arguments": {
             "asset_path": TEST_BP,
-            "operation_type": "custom_python",
-            "params": {"script": (
-                "import unreal\n"
-                f"unreal.EditorAssetLibrary.delete_asset('{TEST_BP}')\n"
-            )},
+            "operation_type": "delete_asset",
+            "params": {},
         }},
     })
 
@@ -111,19 +183,46 @@ def _content_text(result: dict) -> str:
 
 def _is_success(result: dict) -> bool:
     text = _content_text(result)
-    return "success" in text.lower() or "ok" in text.lower()
+    t = text.lower()
+    # "Failed:" prefix = failure; "success" substring alone is ambiguous (appears in "success": false JSON)
+    if t.startswith("failed") or t.startswith("script failed") or t.startswith("unreal editor not"):
+        return False
+    return t.startswith("success") or (t.startswith("batch") and "fail" not in t)
 
 
 # ── skip if editor not running ────────────────────────────────────────────────
 
-@unittest.skipUnless(_is_editor_running(), "Unreal Editor not running on port 30010")
+def _wait_for_editor(timeout_s: int = 15) -> bool:
+    """Poll until the editor is responsive or timeout expires."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if _is_editor_running():
+            return True
+        time.sleep(2)
+    return False
+
+
+@unittest.skipUnless(_MARKER_OK, _SKIP_REASON)
 class IntegrationBase(unittest.TestCase):
     def setUp(self):
-        # Create fresh test BP before each test
-        _write("create_bp", {"parent_class": "/Script/Engine.Actor"})
+        if not _wait_for_editor():
+            self.skipTest(f"Unreal Editor not reachable on port {_TEST_PORT}")
+        r1 = _write("create_bp", {"parent_class": "/Script/Engine.Actor"})
+        if not _is_success(r1):
+            self.fail(f"setUp create_bp failed: {_content_text(r1)}")
+        r2 = _write("compile_and_check")
+        if not _is_success(r2):
+            self.fail(f"setUp compile_and_check failed: {_content_text(r2)}")
 
     def tearDown(self):
         _delete_test_bp()
+        # Force GC so deleted BP UObjects are freed before the next test, then
+        # give the editor a moment to finish any async asset registry updates.
+        try:
+            unreal_mcp.execute_unreal_python("import unreal; unreal.SystemLibrary.collect_garbage()")
+        except Exception:
+            pass
+        time.sleep(2)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -203,16 +302,8 @@ class TestDeleteNode(IntegrationBase):
             {"op": "add_node", "alias": "branch",
              "params": {"node_class": "/Script/BlueprintGraph.K2Node_IfThenElse"}, "x": 200},
         ])
-        # list_nodes before
-        before = _write("list_nodes", {})
-        before_text = _content_text(before)
-
-        # find the actual node name (alias only applies within a batch)
-        result = _batch([
-            {"op": "list_nodes"},
-        ])
-        node_list_text = _content_text(result)
-        # Extract the K2Node_IfThenElse name
+        node_list_result = _write("list_nodes", {})
+        node_list_text = _content_text(node_list_result)
         import re
         match = re.search(r"K2Node_IfThenElse_\d+", node_list_text)
         self.assertIsNotNone(match, f"Branch node not found in: {node_list_text}")
@@ -345,8 +436,12 @@ class TestSmokeInteractGraph(IntegrationBase):
     """Rebuild the core of the player interact system in a scratch BP and verify it compiles."""
 
     def setUp(self):
-        # Use an Actor base so we can add a CharacterMovement-like graph
-        _write("create_bp", {"parent_class": "/Script/Engine.Actor"})
+        r1 = _write("create_bp", {"parent_class": "/Script/Engine.Actor"})
+        if not _is_success(r1):
+            self.fail(f"setUp create_bp failed: {_content_text(r1)}")
+        r2 = _write("compile_and_check")
+        if not _is_success(r2):
+            self.fail(f"setUp compile_and_check failed: {_content_text(r2)}")
 
     def test_line_trace_graph_compiles(self):
         result = _batch([
