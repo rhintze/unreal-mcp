@@ -16,7 +16,7 @@ import re
 import glob
 import datetime
 
-UNREAL_PORT = 30010
+UNREAL_PORT = int(os.environ.get("UNREAL_PORT", "30010"))
 BASE_URL = f"http://localhost:{UNREAL_PORT}/remote"
 
 _PROJECT_ROOT = os.environ.get("UNREAL_PROJECT_ROOT") or os.path.join(os.path.expanduser("~"), ".unreal-mcp", "tmp")
@@ -1453,24 +1453,24 @@ except Exception:
 
 try:
     if operation == "create_bp":
-        existing = unreal.load_asset(asset_path)
-        if not existing:
-            _an = asset_path.split('/')[-1]
-            existing = unreal.find_object(None, asset_path + '.' + _an)
-        if existing:
-            result["success"] = True
-            result["details"] = "Blueprint already exists at " + asset_path
+        parent_class_path = params.get("parent_class", "/Script/Engine.Actor")
+        parent_cls = unreal.load_class(None, parent_class_path)
+        if not parent_cls:
+            result["error"] = "Could not load parent class: " + parent_class_path
         else:
-            parent_class_path = params.get("parent_class", "/Script/Engine.Actor")
-            parent_cls = unreal.load_class(None, parent_class_path)
-            if not parent_cls:
-                result["error"] = "Could not load parent class: " + parent_class_path
+            new_bp = unreal.BlueprintEditorLibrary.create_blueprint_asset_with_parent(asset_path, parent_cls)
+            if new_bp:
+                unreal.EditorAssetLibrary.save_loaded_asset(new_bp)
+                result["success"] = True
+                result["details"] = "Blueprint created at " + asset_path
             else:
-                new_bp = unreal.BlueprintEditorLibrary.create_blueprint_asset_with_parent(asset_path, parent_cls)
-                if new_bp:
-                    unreal.EditorAssetLibrary.save_loaded_asset(new_bp)
+                # Creation failed — check if it already exists (load_asset only called here,
+                # never before create, to avoid poisoning the package registry).
+                _an = asset_path.split('/')[-1]
+                existing = unreal.find_object(None, asset_path + '.' + _an) or unreal.load_asset(asset_path)
+                if existing:
                     result["success"] = True
-                    result["details"] = "Blueprint created at " + asset_path
+                    result["details"] = "Blueprint already exists at " + asset_path
                 else:
                     result["error"] = "create_blueprint_asset_with_parent returned None"
 
@@ -1725,34 +1725,56 @@ try:
                 if not comp_class:
                     result["error"] = f"add_component: could not load class '{{comp_class_path}}'"
                 else:
+                    # SCS is not exposed in UE 5.7 Python — use SubobjectDataSubsystem only.
                     ss = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
                     handles = ss.k2_gather_subobject_data_for_blueprint(bp)
                     if not handles:
                         unreal.BlueprintEditorLibrary.compile_blueprint(bp)
                         handles = ss.k2_gather_subobject_data_for_blueprint(bp)
-                    root_handle = handles[0] if handles else None
-                    if not root_handle:
-                        result["error"] = "add_component: could not find root subobject handle"
+                    # Idempotency check: iterate handles and look for a component of the same class.
+                    _already_exists = False
+                    for _h in handles:
+                        try:
+                            _data = ss.k2_find_subobject_data_from_handle(_h)
+                            _obj = _data.get_object() if _data else None
+                            if _obj is not None and _obj.get_class() == comp_class:
+                                _already_exists = True
+                                break
+                        except Exception:
+                            pass
+                    if _already_exists:
+                        result["success"] = True
+                        result["details"] = {{"component_name": comp_name, "class": comp_class_path, "already_existed": True}}
                     else:
-                        add_params = unreal.AddNewSubobjectParams()
-                        add_params.set_editor_property("parent_handle", root_handle)
-                        add_params.set_editor_property("new_class", comp_class)
-                        add_params.set_editor_property("blueprint_context", bp)
-                        new_handle, fail_reason = ss.add_new_subobject(add_params)
-                        if not new_handle:
-                            result["error"] = f"add_component failed: {{fail_reason}}"
+                        root_handle = handles[0] if handles else None
+                        if not root_handle:
+                            result["error"] = "add_component: could not find root subobject handle"
                         else:
-                            if comp_name:
-                                ss.rename_subobject(new_handle, unreal.Text(comp_name))
-                            data = ss.k2_find_subobject_data_from_handle(new_handle)
-                            added_name = ""
-                            try:
-                                added_name = str(data.get_editor_property("variable_name"))
-                            except Exception:
-                                pass
-                            unreal.BlueprintEditorLibrary.compile_blueprint(bp)
-                            result["success"] = True
-                            result["details"] = {{"component_name": added_name or comp_name, "class": comp_class_path}}
+                            add_params = unreal.AddNewSubobjectParams()
+                            add_params.set_editor_property("parent_handle", root_handle)
+                            add_params.set_editor_property("new_class", comp_class)
+                            add_params.set_editor_property("blueprint_context", bp)
+                            new_handle, fail_reason = ss.add_new_subobject(add_params)
+                            if not new_handle:
+                                result["error"] = f"add_component failed: {{fail_reason}}"
+                            else:
+                                if comp_name:
+                                    ss.rename_subobject(new_handle, unreal.Text(comp_name))
+                                data = ss.k2_find_subobject_data_from_handle(new_handle)
+                                added_name = ""
+                                try:
+                                    added_name = str(data.get_editor_property("variable_name"))
+                                except Exception:
+                                    pass
+                                unreal.BlueprintEditorLibrary.compile_blueprint(bp)
+                                # Save to settle fragile state — without this, BP deletion
+                                # in tearDown can crash UE 5.7 with an Object.h assertion.
+                                try:
+                                    unreal.EditorAssetLibrary.save_loaded_asset(bp)
+                                except Exception:
+                                    pass
+                                result["success"] = True
+                                result["details"] = {{"component_name": added_name or comp_name, "class": comp_class_path}}
 
         elif operation == "add_comment":
             graph = _find_graph(bp, graph_name)
