@@ -15,8 +15,15 @@
 #include "EdGraph/EdGraphSchema.h"
 #include "EdGraphSchema_K2.h"
 #include "Engine/Blueprint.h"
+#include "Engine/SCS_Node.h"
+#include "Engine/SimpleConstructionScript.h"
+#include "Components/ActorComponent.h"
+#include "Components/SceneComponent.h"
+#include "GameFramework/Actor.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "ScopedTransaction.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogNodeAuthoring, Log, All);
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -458,4 +465,135 @@ bool UNodeAuthoringLibrary::ImplementInterface(UBlueprint* Blueprint, const FStr
 	Blueprint->Modify();
 	FBlueprintEditorUtils::ImplementNewInterface(Blueprint, FName(*InterfaceClassPath));
 	return true;
+}
+
+// ── Component authoring (SCS direct path) ────────────────────────────────────
+
+FString UNodeAuthoringLibrary::AddComponentToBlueprint(
+	UBlueprint* Blueprint,
+	TSubclassOf<UActorComponent> ComponentClass,
+	FName DesiredName)
+{
+	if (!Blueprint || !ComponentClass)
+	{
+		UE_LOG(LogNodeAuthoring, Warning, TEXT("AddComponentToBlueprint: null Blueprint or ComponentClass"));
+		return FString();
+	}
+
+	if (!Blueprint->ParentClass || !Blueprint->ParentClass->IsChildOf(AActor::StaticClass()))
+	{
+		UE_LOG(LogNodeAuthoring, Warning,
+			TEXT("AddComponentToBlueprint: %s is not Actor-derived; SCS unavailable"),
+			*Blueprint->GetName());
+		return FString();
+	}
+
+	USimpleConstructionScript* SCS = Blueprint->SimpleConstructionScript;
+	if (!SCS)
+	{
+		UE_LOG(LogNodeAuthoring, Warning,
+			TEXT("AddComponentToBlueprint: %s has no SCS"), *Blueprint->GetName());
+		return FString();
+	}
+
+	// Idempotency: match by class.
+	for (USCS_Node* Existing : SCS->GetAllNodes())
+	{
+		if (Existing && Existing->ComponentClass == ComponentClass.Get())
+		{
+			return Existing->GetVariableName().ToString();
+		}
+	}
+
+	FScopedTransaction Transaction(NSLOCTEXT("NodeAuthoring", "AddComponent", "Add Component"));
+	Blueprint->Modify();
+	SCS->Modify();
+
+	USCS_Node* NewNode = SCS->CreateNode(ComponentClass, DesiredName);
+	if (!NewNode)
+	{
+		UE_LOG(LogNodeAuthoring, Warning,
+			TEXT("AddComponentToBlueprint: CreateNode returned null for %s on %s"),
+			*ComponentClass->GetName(), *Blueprint->GetName());
+		Transaction.Cancel();
+		return FString();
+	}
+
+	const bool bIsSceneComponent = ComponentClass->IsChildOf(USceneComponent::StaticClass());
+	USCS_Node* DefaultRoot = SCS->GetDefaultSceneRootNode();
+
+	if (bIsSceneComponent && DefaultRoot && DefaultRoot != NewNode)
+	{
+		// Second arg is bAddToAllNodes (not bRegenerateGuid) — must be true so
+		// SCS->GetAllNodes() returns the new node for later idempotency lookups.
+		DefaultRoot->AddChildNode(NewNode, /*bAddToAllNodes=*/ true);
+	}
+	else
+	{
+		SCS->AddNode(NewNode);
+	}
+
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+
+	return NewNode->GetVariableName().ToString();
+}
+
+bool UNodeAuthoringLibrary::RemoveComponentFromBlueprint(
+	UBlueprint* Blueprint,
+	FName VariableName)
+{
+	if (!Blueprint || !Blueprint->SimpleConstructionScript || VariableName.IsNone())
+	{
+		return false;
+	}
+
+	USimpleConstructionScript* SCS = Blueprint->SimpleConstructionScript;
+	USCS_Node* Target = nullptr;
+	for (USCS_Node* Node : SCS->GetAllNodes())
+	{
+		if (Node && Node->GetVariableName() == VariableName)
+		{
+			Target = Node;
+			break;
+		}
+	}
+	if (!Target)
+	{
+		return false;
+	}
+
+	// Refuse to remove the DefaultSceneRoot — removing it corrupts the SCS hierarchy.
+	if (Target == SCS->GetDefaultSceneRootNode())
+	{
+		UE_LOG(LogNodeAuthoring, Warning,
+			TEXT("RemoveComponentFromBlueprint: refusing to remove DefaultSceneRoot on %s"),
+			*Blueprint->GetName());
+		return false;
+	}
+
+	const FScopedTransaction Transaction(NSLOCTEXT("NodeAuthoring", "RemoveComponent", "Remove Component"));
+	Blueprint->Modify();
+	SCS->Modify();
+	SCS->RemoveNodeAndPromoteChildren(Target);
+
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	return true;
+}
+
+bool UNodeAuthoringLibrary::BlueprintHasComponentClass(
+	UBlueprint* Blueprint,
+	TSubclassOf<UActorComponent> ComponentClass)
+{
+	if (!Blueprint || !ComponentClass || !Blueprint->SimpleConstructionScript)
+	{
+		return false;
+	}
+	for (USCS_Node* Node : Blueprint->SimpleConstructionScript->GetAllNodes())
+	{
+		if (Node && Node->ComponentClass == ComponentClass.Get())
+		{
+			return true;
+		}
+	}
+	return false;
 }

@@ -1725,56 +1725,26 @@ try:
                 if not comp_class:
                     result["error"] = f"add_component: could not load class '{{comp_class_path}}'"
                 else:
-                    # SCS is not exposed in UE 5.7 Python — use SubobjectDataSubsystem only.
-                    ss = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
-                    handles = ss.k2_gather_subobject_data_for_blueprint(bp)
-                    if not handles:
+                    # Detect idempotency via NodeAuthoring's C++ SCS check — UE 5.7 Python
+                    # SubobjectDataSubsystem bindings are unreliable for inspecting handles.
+                    # See docs/PRD-AddComponentToBlueprint.md.
+                    _was_present = False
+                    try:
+                        _was_present = bool(unreal.NodeAuthoringLibrary.blueprint_has_component_class(bp, comp_class))
+                    except Exception:
+                        pass
+                    _desired = unreal.Name(comp_name) if comp_name else unreal.Name("None")
+                    _var_name = unreal.NodeAuthoringLibrary.add_component_to_blueprint(bp, comp_class, _desired)
+                    if not _var_name:
+                        result["error"] = f"add_component: AddComponentToBlueprint failed for '{{comp_class_path}}'"
+                    else:
                         unreal.BlueprintEditorLibrary.compile_blueprint(bp)
-                        handles = ss.k2_gather_subobject_data_for_blueprint(bp)
-                    # Idempotency check: iterate handles and look for a component of the same class.
-                    _already_exists = False
-                    for _h in handles:
                         try:
-                            _data = ss.k2_find_subobject_data_from_handle(_h)
-                            _obj = _data.get_object() if _data else None
-                            if _obj is not None and _obj.get_class() == comp_class:
-                                _already_exists = True
-                                break
+                            unreal.EditorAssetLibrary.save_loaded_asset(bp)
                         except Exception:
                             pass
-                    if _already_exists:
                         result["success"] = True
-                        result["details"] = {{"component_name": comp_name, "class": comp_class_path, "already_existed": True}}
-                    else:
-                        root_handle = handles[0] if handles else None
-                        if not root_handle:
-                            result["error"] = "add_component: could not find root subobject handle"
-                        else:
-                            add_params = unreal.AddNewSubobjectParams()
-                            add_params.set_editor_property("parent_handle", root_handle)
-                            add_params.set_editor_property("new_class", comp_class)
-                            add_params.set_editor_property("blueprint_context", bp)
-                            new_handle, fail_reason = ss.add_new_subobject(add_params)
-                            if not new_handle:
-                                result["error"] = f"add_component failed: {{fail_reason}}"
-                            else:
-                                if comp_name:
-                                    ss.rename_subobject(new_handle, unreal.Text(comp_name))
-                                data = ss.k2_find_subobject_data_from_handle(new_handle)
-                                added_name = ""
-                                try:
-                                    added_name = str(data.get_editor_property("variable_name"))
-                                except Exception:
-                                    pass
-                                unreal.BlueprintEditorLibrary.compile_blueprint(bp)
-                                # Save to settle fragile state — without this, BP deletion
-                                # in tearDown can crash UE 5.7 with an Object.h assertion.
-                                try:
-                                    unreal.EditorAssetLibrary.save_loaded_asset(bp)
-                                except Exception:
-                                    pass
-                                result["success"] = True
-                                result["details"] = {{"component_name": added_name or comp_name, "class": comp_class_path}}
+                        result["details"] = {{"component_name": str(_var_name), "class": comp_class_path, "already_existed": _was_present}}
 
         elif operation == "add_comment":
             graph = _find_graph(bp, graph_name)

@@ -14,6 +14,8 @@ class UK2Node_Event;
 class UK2Node_InputKey;
 class UK2Node_EnhancedInputAction;
 class UInputAction;
+class UActorComponent;
+class UBlueprint;
 
 /**
  * Blueprint-callable graph authoring utilities exposed to Python via MCP.
@@ -157,4 +159,51 @@ public:
 	/** Set the InputAction reference on a K2Node_EnhancedInputAction node and reconstruct it. */
 	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
 	static bool ConfigureEnhancedInputActionNode(UK2Node* Node, UInputAction* InputAction);
+
+	/**
+	 * Add a component template to a Blueprint via direct SCS manipulation —
+	 * bypasses SubobjectDataSubsystem to avoid the UE 5.7 Object.h assertion
+	 * that fires when a BP modified via that subsystem is later deleted.
+	 *
+	 * Returns the variable name of the added component on success ("Mesh",
+	 * "PointLight1", ...), or an empty string on failure. Marks the BP as
+	 * structurally modified so the next compile picks up the change.
+	 *
+	 * If a component with the same class already exists, returns its existing
+	 * variable name (idempotent). DesiredName is honored when provided and
+	 * unique; otherwise UE auto-generates one.
+	 *
+	 * The Blueprint is not compiled — callers are responsible for compiling
+	 * after the call (matching AddNodeToGraph's contract).
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static FString AddComponentToBlueprint(
+		UBlueprint* Blueprint,
+		TSubclassOf<UActorComponent> ComponentClass,
+		FName DesiredName);
+
+	/**
+	 * Remove a component template from a Blueprint by variable name.
+	 * Returns true if a node with that variable name was found and removed.
+	 * Refuses to remove the DefaultSceneRoot. Marks the BP structurally modified.
+	 *
+	 * Useful for tests and for Python-side teardown helpers that clear
+	 * components before deleting an asset.
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool RemoveComponentFromBlueprint(
+		UBlueprint* Blueprint,
+		FName VariableName);
+
+	/**
+	 * Returns true if the Blueprint's SCS already contains a node whose
+	 * ComponentClass matches the given class. Used by Python callers to
+	 * report idempotency truthfully — UE 5.7's Python SubobjectDataSubsystem
+	 * bindings return unreliable handle data, so this C++-side check is the
+	 * only dependable way to inspect SCS contents from outside.
+	 */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool BlueprintHasComponentClass(
+		UBlueprint* Blueprint,
+		TSubclassOf<UActorComponent> ComponentClass);
 };

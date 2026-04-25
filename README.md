@@ -57,9 +57,14 @@ Unit tests (no Unreal needed):
 python -m pytest tests/test_unreal_mcp.py -v
 ```
 
-Integration tests (Unreal must be open with a level loaded):
+Integration tests (Unreal must be open with a level loaded). The component tests
+live in a second file and must run in a separate pytest invocation against a
+fresh editor session — see "Known limitations" below.
+
 ```
-python -m pytest tests/test_integration.py -v
+pytest tests/test_integration.py -v       # 14 graph/var/function/compile tests
+# Restart the test editor here.
+pytest tests/test_components.py -v        # 5 SCS-component tests, incl. 20x regression loop
 ```
 
 ## Supported operations
@@ -79,4 +84,6 @@ Developed and tested on Unreal Engine 5.7. The NodeAuthoring plugin must be rebu
 
 ## Known limitations
 
-- **`add_component` is stable for normal usage but unsuitable for tight create→add→delete loops.** UE 5.7's only Python-accessible component API is `SubobjectDataSubsystem.add_new_subobject`, which leaves the editor in a fragile state after each add. Saving the asset (which `add_component` does automatically) settles things for typical workflows. However, repeatedly creating a Blueprint, adding a component, and deleting the Blueprint in the same editor session can trigger an `Object.h` assertion crash. The two integration tests that exercise this cycle are `@unittest.skip`'d for that reason — see `tests/test_integration.py::TestComponents`.
+- **`add_component` is fully stable** thanks to the C++ `UNodeAuthoringLibrary::AddComponentToBlueprint` path (added in `plugin/NodeAuthoring/`). It bypasses `SubobjectDataSubsystem` entirely, which fixes the UE 5.7 `Object.h` assertion crash that the older Python implementation hit on BP delete. The 20× create→add→delete regression loop in `tests/test_components.py` covers this directly. See `docs/PRD-AddComponentToBlueprint.md`.
+
+- **The full integration suite must be split into two pytest invocations** with a UE editor restart between them. Combining the 14 graph tests and the 5 component tests in one run reliably destabilizes UE 5.7 around the 12th BP create/delete cycle (separate from the `add_component` issue — appears to be cumulative editor state). Each file passes cleanly on its own. The split is enforced by file structure, not test markers.
