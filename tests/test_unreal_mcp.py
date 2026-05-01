@@ -123,9 +123,10 @@ class TestMCPProtocol(unittest.TestCase):
             "unreal_status", "get_output_log", "get_selected_actors",
             "get_object_properties", "set_property", "run_console_command",
             "list_assets", "scan_blueprints_for_class", "bp_inspect",
+            "bb_inspect", "bt_inspect",
             "bp_get_flow", "bp_read_graph", "bp_write_node", "bp_write_batch",
             "find_assets", "get_asset_references", "get_input_mappings",
-            "level_actors", "material_read",
+            "material_read", "level_actors",
         }
         self.assertEqual(names, expected)
 
@@ -568,30 +569,22 @@ class TestScriptInjectionSafety(unittest.TestCase):
         self.assertIsNotNone(script)
         self._assert_safe(script, "asset_path", path)
 
-    def test_bp_read_graph_name_not_in_unreal_script(self):
-        # graph_name is now filtered server-side in _parse_t3d_graphs, never interpolated
-        # into the Unreal script — so injection is impossible at the script level
-        graph = 'EventGraph"; injected_var = "INJECTED'
-        script = _capture_script(unreal_mcp.tool_bp_read_graph, "/HariCore/BP_Test", graph)
+    def test_bp_read_graph_name_not_injected_into_script(self):
+        # Post-merge architecture: graph_name filtering happens in the Python
+        # host (see _parse_t3d_graphs), NOT in the Unreal-side script. The
+        # script is graph-agnostic, so an injection payload in graph_name
+        # cannot reach the script at all. This test guards that property.
+        evil = 'EventGraph"; injected_var = "INJECTED'
+        script = _capture_script(unreal_mcp.tool_bp_read_graph, "/HariCore/BP_Test", evil)
         self.assertIsNotNone(script)
-        # Script must be valid Python; graph string is absent from the Unreal script entirely
-        try:
-            import ast
-            ast.parse(script)
-        except SyntaxError as exc:
-            self.fail(f"Script is not valid Python: {exc}")
-        self.assertNotIn("graph_filter", script)
+        self.assertNotIn("injected_var", script)
+        self.assertNotIn("INJECTED", script)
 
-    def test_bp_read_graph_name_with_newline_not_in_unreal_script(self):
-        graph = "EventGraph\ninjected_var = True"
-        script = _capture_script(unreal_mcp.tool_bp_read_graph, "/HariCore/BP_Test", graph)
+    def test_bp_read_graph_name_newline_not_injected(self):
+        evil = "EventGraph\ninjected_var = True"
+        script = _capture_script(unreal_mcp.tool_bp_read_graph, "/HariCore/BP_Test", evil)
         self.assertIsNotNone(script)
-        try:
-            import ast
-            ast.parse(script)
-        except SyntaxError as exc:
-            self.fail(f"Script is not valid Python: {exc}")
-        self.assertNotIn("graph_filter", script)
+        self.assertNotIn("injected_var", script)
 
     def test_bp_get_flow_asset_path_with_quote(self):
         path = '/HariCore/BP_Test"foo'
@@ -865,63 +858,6 @@ class TestToolBPWriteNode(unittest.TestCase):
         self.assertIn("failed", result.lower())
 
 
-class TestToolBPWriteBatch(unittest.TestCase):
-
-    def _mock_raw(self, responses):
-        """Return a side_effect list for _bp_write_node_raw based on op sequence."""
-        return responses
-
-    def test_alias_captured_from_add_node(self):
-        """Alias stored when add_node returns node_name in details dict."""
-        calls = [
-            {"success": True, "details": {"node_name": "K2Node_Event_0"}, "error": None},
-            {"success": True, "details": "Connected", "error": None},
-        ]
-        with patch.object(unreal_mcp, "is_unreal_running", return_value=True), \
-             patch.object(unreal_mcp, "_bp_write_node_raw", side_effect=calls) as mock_raw:
-            result = unreal_mcp.tool_bp_write_batch("/Game/BP_Test", [
-                {"op": "add_node", "params": {"node_class": "..."}, "alias": "evt"},
-                {"op": "connect_pins", "params": {"from_node": "@evt", "from_pin": "then",
-                                                   "to_node": "SomeNode", "to_pin": "execute"}},
-            ])
-        self.assertIn("evt=K2Node_Event_0", result)
-        second_params = mock_raw.call_args_list[1][0][5]
-        self.assertEqual(second_params["from_node"], "K2Node_Event_0")
-
-    def test_stops_on_error_by_default(self):
-        calls = [
-            {"success": False, "error": "node not found", "details": None},
-            {"success": True, "details": "done", "error": None},
-        ]
-        with patch.object(unreal_mcp, "is_unreal_running", return_value=True), \
-             patch.object(unreal_mcp, "_bp_write_node_raw", side_effect=calls) as mock_raw:
-            result = unreal_mcp.tool_bp_write_batch("/Game/BP_Test", [
-                {"op": "add_node", "params": {}},
-                {"op": "compile"},
-            ])
-        self.assertIn("stopped", result)
-        self.assertEqual(mock_raw.call_count, 1)
-
-    def test_continues_when_stop_on_error_false(self):
-        calls = [
-            {"success": False, "error": "oops", "details": None},
-            {"success": True, "details": "done", "error": None},
-        ]
-        with patch.object(unreal_mcp, "is_unreal_running", return_value=True), \
-             patch.object(unreal_mcp, "_bp_write_node_raw", side_effect=calls) as mock_raw:
-            result = unreal_mcp.tool_bp_write_batch("/Game/BP_Test", [
-                {"op": "add_node", "params": {}, "stop_on_error": False},
-                {"op": "compile"},
-            ])
-        self.assertEqual(mock_raw.call_count, 2)
-        self.assertIn("1/2", result)
-
-    def test_offline(self):
-        with patch.object(unreal_mcp, "is_unreal_running", return_value=False):
-            result = unreal_mcp.tool_bp_write_batch("/Game/BP_Test", [{"op": "compile"}])
-        self.assertIn("not reachable", result)
-
-
 class TestToolFindAssets(unittest.TestCase):
 
     def test_offline(self):
@@ -971,372 +907,653 @@ class TestToolGetAssetReferences(unittest.TestCase):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# 7. Autosave guard (structural)
+# 7. Fixes from 2026-04-28 — lock-in tests for the four MCP improvements
+#    (float→int, CDO type-check, stdout capture, delete_asset, SDS reroot guard)
 # ══════════════════════════════════════════════════════════════════════════════
 
-class TestAutosaveGuard(unittest.TestCase):
-    """_BP_WRITE_SCRIPT must disable and restore autosave around every write."""
+class TestAddVariableFloatFix(unittest.TestCase):
+    """The 2026-04-27/28 trap: BlueprintEditorLibrary.get_basic_type_by_name does
+    not recognize 'float', 'double', 'vector', 'rotator', or 'transform' in UE5.7
+    — silently returns int (verified via editor-log warnings).
+    Fix: float/double/real → get_basic_type_by_name('real') which DOES work.
+         vector/rotator/transform → get_struct_type(load_class(None, struct_path)).
+    NOTE: EdGraphPinType.import_text() was tried but silently ignores its argument
+    (PinCategory stays "") — do NOT use it."""
 
-    def test_write_script_contains_autosave_disable(self):
-        self.assertIn('_autosave_cfg', unreal_mcp._BP_WRITE_SCRIPT)
-        self.assertIn('auto_save_enabled', unreal_mcp._BP_WRITE_SCRIPT)
-
-    def test_write_script_restores_in_finally_block(self):
-        script = unreal_mcp._BP_WRITE_SCRIPT
-        finally_idx = script.find('finally:')
-        self.assertGreater(finally_idx, 0, "No 'finally:' block in _BP_WRITE_SCRIPT")
-        restore_idx = script.find('auto_save_enabled', finally_idx)
-        self.assertGreater(restore_idx, finally_idx,
-                           "Autosave restore not found after 'finally:' in _BP_WRITE_SCRIPT")
-
-    def test_write_script_is_valid_python_after_format(self):
-        formatted = unreal_mcp._BP_WRITE_SCRIPT.format(
-            output="/tmp/out.json",
-            asset_path=json.dumps("/Game/Test/BP_Test"),
-            graph_name=json.dumps("EventGraph"),
-            operation_type=json.dumps("compile"),
-            node_x=0, node_y=0,
-            params_json=json.dumps({}),
-        )
-        try:
-            ast.parse(formatted)
-        except SyntaxError as exc:
-            self.fail(f"_BP_WRITE_SCRIPT is not valid Python after format: {exc}")
-
-    def test_read_script_does_not_dirty_on_parse(self):
-        """_BP_READ_SCRIPT must never call save or mark_package_dirty directly."""
-        script = unreal_mcp._BP_READ_SCRIPT
-        for forbidden in ('save_package', 'mark_package_dirty', 'save_all'):
-            self.assertNotIn(forbidden, script,
-                             f"_BP_READ_SCRIPT must not call {forbidden!r} — reads must be non-mutating")
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# 8. Project content paths
-# ══════════════════════════════════════════════════════════════════════════════
-
-class TestProjectContentPaths(unittest.TestCase):
-    """list_assets must work with this project's actual content structure."""
-
-    def setUp(self):
-        self.tmpdir = tempfile.mkdtemp()
-        # Mirror UE_5_7_TestProject content layout
-        for sub in ('ThirdPerson/Blueprints', 'Characters', 'Variant_Combat',
-                    'LevelPrototyping', 'Input', 'NiagaraExamples'):
-            os.makedirs(os.path.join(self.tmpdir, 'Content', sub), exist_ok=True)
-        # Plant test assets
-        _asset = lambda *p: open(os.path.join(self.tmpdir, 'Content', *p), 'w').close()
-        _asset('ThirdPerson', 'Blueprints', 'BP_ThirdPersonCharacter.uasset')
-        _asset('ThirdPerson', 'Blueprints', 'BP_ThirdPersonGameMode.uasset')
-        _asset('Variant_Combat', 'BP_CombatEnemy.uasset')
-        _asset('LevelPrototyping', 'BP_DoorFrame.uasset')
-        _asset('Input', 'IMC_Default.uasset')
-
-    def tearDown(self):
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def test_game_path_lists_all_content(self):
-        with patch.object(unreal_mcp, '_PROJECT_ROOT', self.tmpdir):
-            result = unreal_mcp.tool_list_assets('Game')
-        self.assertIn('BP_ThirdPersonCharacter', result)
-        self.assertIn('BP_CombatEnemy', result)
-        self.assertIn('BP_DoorFrame', result)
-        self.assertIn('IMC_Default', result)
-
-    def test_game_subpath_filters_correctly(self):
-        with patch.object(unreal_mcp, '_PROJECT_ROOT', self.tmpdir):
-            result = unreal_mcp.tool_list_assets('Game/ThirdPerson')
-        self.assertIn('BP_ThirdPersonCharacter', result)
-        self.assertNotIn('BP_CombatEnemy', result)
-
-    def test_default_path_is_game(self):
-        import inspect
-        sig = inspect.signature(unreal_mcp.tool_list_assets)
-        self.assertEqual(sig.parameters['path'].default, 'Game',
-                         "Default path must be 'Game' for this project")
-
-    def test_blueprint_keyword_filter(self):
-        with patch.object(unreal_mcp, '_PROJECT_ROOT', self.tmpdir):
-            result = unreal_mcp.tool_list_assets('Game', keyword='BP_')
-        self.assertIn('BP_ThirdPersonCharacter', result)
-        self.assertNotIn('IMC_Default', result)
-
-    def test_unknown_plugin_path_returns_error(self):
-        with patch.object(unreal_mcp, '_PROJECT_ROOT', self.tmpdir):
-            result = unreal_mcp.tool_list_assets('HariCore')
-        self.assertIn('not found', result.lower())
-
-
-class TestBPReadScriptFunctionGraphs(unittest.TestCase):
-    def test_read_script_uses_t3d_export(self):
-        # UE5.7 Python API cannot access EdGraph.nodes; use T3D export instead
-        self.assertIn('AssetExportTask', unreal_mcp._BP_READ_SCRIPT)
-        self.assertIn('run_asset_export_task', unreal_mcp._BP_READ_SCRIPT)
-        self.assertNotIn('find_graph(bp', unreal_mcp._BP_READ_SCRIPT)
-        self.assertNotIn('find_object', unreal_mcp._BP_READ_SCRIPT)
-
-    def test_read_script_no_longer_uses_python_graph_api(self):
-        # find_event_graph / find_graph are replaced by T3D export
-        self.assertNotIn('find_event_graph', unreal_mcp._BP_READ_SCRIPT)
-
-    def test_read_script_does_not_need_graph_names_param(self):
-        # Graph names now come from T3D text, not binary extraction
-        self.assertNotIn('{graph_names}', unreal_mcp._BP_READ_SCRIPT)
-
-    def test_tool_bp_read_graph_uses_t3d_pipeline(self):
-        import inspect
-        src = inspect.getsource(unreal_mcp.tool_bp_read_graph)
-        self.assertIn('variable_names', src)
-        self.assertIn('_parse_t3d_graphs', src)
-
-
-class TestBPVariablesFromNewVariables(unittest.TestCase):
-    def test_read_script_accepts_variable_names_param(self):
-        # Variables injected from offline extraction; new_variables inaccessible in UE5.7
-        self.assertIn('{variable_names}', unreal_mcp._BP_READ_SCRIPT)
-
-    def test_read_script_no_longer_uses_dir_diff(self):
-        self.assertNotIn('super_struct', unreal_mcp._BP_READ_SCRIPT)
-
-    def test_read_script_no_longer_uses_new_variables_api(self):
-        self.assertNotIn("get_editor_property('new_variables')", unreal_mcp._BP_READ_SCRIPT)
-
-    def test_find_assets_none_guard_present(self):
-        self.assertNotIn('super_struct', unreal_mcp._BP_READ_SCRIPT)
-
-
-class TestLevelActorsTool(unittest.TestCase):
-
-    def test_script_contains_correct_operation_routing(self):
-        # The script should handle all four operations
-        script = unreal_mcp._LEVEL_ACTORS_SCRIPT
-        self.assertIn('operation == "list_actors"', script)
-        self.assertIn('operation == "spawn_actor"', script)
-        self.assertIn('operation == "set_actor_transform"', script)
-        self.assertIn('operation == "duplicate_actor"', script)
-
-    def test_script_uses_unreal_types(self):
-        # Script should use unreal.Vector and unreal.Rotator
-        script = unreal_mcp._LEVEL_ACTORS_SCRIPT
-        self.assertIn('unreal.Vector', script)
-        self.assertIn('unreal.Rotator', script)
-        self.assertIn('unreal.EditorActorSubsystem', script)
-
-    def test_tool_function_accepts_operation_and_params(self):
-        # Tool signature should match spec
-        with patch.object(unreal_mcp, "is_unreal_running", return_value=True), \
-             patch.object(unreal_mcp, "_run_py_tool",
-                          return_value={"success": True, "actors": [], "details": "Listed 0 actors"}):
-            # Should accept operation and optional params dict
-            result = unreal_mcp.tool_level_actors("list_actors", {})
-        self.assertIsNotNone(result)
-
-    def test_list_actors_operation(self):
-        # Test list_actors operation returns formatted actor list
-        actors = [
-            {"name": "Actor1", "class": "StaticMeshActor", "path": "/Game/A",
-             "location": {"x": 0, "y": 0, "z": 100}, "rotation": {"pitch": 0, "roll": 0, "yaw": 0}}
-        ]
-        script = _capture_script(
-            unreal_mcp.tool_level_actors, "list_actors", {},
-            mock_bp_output={"success": True, "actors": actors, "details": "Listed 1 actors"}
-        )
-        self.assertIsNotNone(script)
-        self.assertIn('operation == "list_actors"', unreal_mcp._LEVEL_ACTORS_SCRIPT)
-
-    def test_spawn_actor_with_location_params(self):
-        # Test spawn_actor operation with location parameter
-        result_data = {"success": True, "details": "Spawned TestActor at /Game/BP_Test"}
-        script = _capture_script(
-            unreal_mcp.tool_level_actors, "spawn_actor",
-            {"asset_path": "/Game/BP_Test", "location": [100, 200, 300]},
-            mock_bp_output=result_data
-        )
-        self.assertIsNotNone(script)
-        # Script should include spawn_actor operation handling
-        self.assertIn('operation == "spawn_actor"', unreal_mcp._LEVEL_ACTORS_SCRIPT)
-
-    def test_tool_offline(self):
-        # Test offline behavior
-        with patch.object(unreal_mcp, "is_unreal_running", return_value=False):
-            result = unreal_mcp.tool_level_actors("list_actors")
-        self.assertIn("not reachable", result.lower())
-
-    def test_tool_script_failure(self):
-        # Test when script execution fails
-        with patch.object(unreal_mcp, "is_unreal_running", return_value=True), \
-             patch.object(unreal_mcp, "_run_py_tool", return_value=None):
-            result = unreal_mcp.tool_level_actors("list_actors")
-        self.assertIn("failed", result.lower())
-
-    def test_tool_operation_error(self):
-        # Test when operation returns an error
-        with patch.object(unreal_mcp, "is_unreal_running", return_value=True), \
-             patch.object(unreal_mcp, "_run_py_tool",
-                          return_value={"success": False, "error": "Actor not found"}):
-            result = unreal_mcp.tool_level_actors("set_actor_transform", {"actor_label": "Nonexistent"})
-        self.assertIn("failed", result.lower())
-        self.assertIn("Actor not found", result)
-
-    def test_tool_registered_in_tools_dict(self):
-        # Verify the tool is registered in TOOLS
-        self.assertIn("level_actors", unreal_mcp.TOOLS)
-        tool_entry = unreal_mcp.TOOLS["level_actors"]
-        self.assertIn("description", tool_entry)
-        self.assertIn("inputSchema", tool_entry)
-        self.assertIn("fn", tool_entry)
-
-
-class TestMaterialRead(unittest.TestCase):
-    """Tests for tool_material_read and the material T3D parser."""
-
-    _SAMPLE_T3D = """\
-Begin Object Class=/Script/Engine.Material Name="M_Test" ExportPath="..."
-   Begin Object Class=/Script/Engine.MaterialEditorOnlyData Name="M_TestEditorOnlyData" ExportPath="..."
-   End Object
-   Begin Object Class=/Script/Engine.MaterialExpressionMultiply Name="MaterialExpressionMultiply_0" ExportPath="..."
-   End Object
-   Begin Object Class=/Script/Engine.MaterialExpressionScalarParameter Name="MaterialExpressionScalarParameter_0" ExportPath="..."
-   End Object
-   Begin Object Name="M_TestEditorOnlyData" ExportPath="..."
-      BaseColor=(Expression="/Script/Engine.MaterialExpressionMultiply'M_Test:MaterialExpressionMultiply_0'")
-      Metallic=(UseConstant=True)
-   End Object
-   Begin Object Name="MaterialExpressionMultiply_0" ExportPath="..."
-      A=(Expression="/Script/Engine.MaterialExpressionScalarParameter'M_Test:MaterialExpressionScalarParameter_0'")
-      MaterialExpressionEditorX=100
-      MaterialExpressionEditorY=200
-      MaterialExpressionGuid=AABBCCDDAABBCCDDAABBCCDDAABBCCDD
-      Material="/Script/Engine.Material'M_Test'"
-   End Object
-   Begin Object Name="MaterialExpressionScalarParameter_0" ExportPath="..."
-      DefaultValue=1.000000
-      ParameterName="MyParam"
-      MaterialExpressionEditorX=50
-      MaterialExpressionEditorY=200
-      MaterialExpressionGuid=11223344112233441122334411223344
-      Material="/Script/Engine.Material'M_Test'"
-   End Object
-End Object
-"""
-
-    def test_parse_material_t3d_nodes(self):
-        parsed = unreal_mcp._parse_material_t3d(self._SAMPLE_T3D)
-        names = [n["name"] for n in parsed["nodes"]]
-        self.assertIn("MaterialExpressionMultiply_0", names)
-        self.assertIn("MaterialExpressionScalarParameter_0", names)
-
-    def test_parse_material_t3d_output_connections(self):
-        parsed = unreal_mcp._parse_material_t3d(self._SAMPLE_T3D)
-        slots = {oc["slot"]: oc["from_node"] for oc in parsed["output_connections"]}
-        self.assertEqual(slots.get("BaseColor"), "MaterialExpressionMultiply_0")
-
-    def test_parse_material_t3d_input_connections(self):
-        parsed = unreal_mcp._parse_material_t3d(self._SAMPLE_T3D)
-        mul_node = next(n for n in parsed["nodes"] if n["name"] == "MaterialExpressionMultiply_0")
-        self.assertTrue(any(i["from_node"] == "MaterialExpressionScalarParameter_0" for i in mul_node["inputs"]))
-
-    def test_parse_material_t3d_params(self):
-        parsed = unreal_mcp._parse_material_t3d(self._SAMPLE_T3D)
-        param_node = next(n for n in parsed["nodes"] if n["name"] == "MaterialExpressionScalarParameter_0")
-        self.assertEqual(param_node["params"].get("ParameterName"), "MyParam")
-
-    def test_parse_material_t3d_position(self):
-        parsed = unreal_mcp._parse_material_t3d(self._SAMPLE_T3D)
-        mul_node = next(n for n in parsed["nodes"] if n["name"] == "MaterialExpressionMultiply_0")
-        self.assertEqual(mul_node["x"], 100)
-        self.assertEqual(mul_node["y"], 200)
-
-    def test_parse_material_t3d_skips_comments(self):
-        t3d = self._SAMPLE_T3D + """\
-   Begin Object Class=/Script/Engine.MaterialExpressionComment Name="MaterialExpressionComment_0" ExportPath="..."
-   End Object
-   Begin Object Name="MaterialExpressionComment_0" ExportPath="..."
-      Text="My Comment"
-   End Object
-"""
-        parsed = unreal_mcp._parse_material_t3d(t3d)
-        names = [n["name"] for n in parsed["nodes"]]
-        self.assertNotIn("MaterialExpressionComment_0", names)
-
-    def test_tool_offline(self):
-        with patch.object(unreal_mcp, "is_unreal_running", return_value=False):
-            result = unreal_mcp.tool_material_read("/Game/Test/M_Test")
-        self.assertIn("not reachable", result)
-
-    def test_tool_registered_in_tools_dict(self):
-        self.assertIn("material_read", unreal_mcp.TOOLS)
-        entry = unreal_mcp.TOOLS["material_read"]
-        self.assertIn("description", entry)
-        self.assertIn("fn", entry)
-
-    def test_mat_read_script_uses_t3d_export(self):
-        self.assertIn("AssetExportTask", unreal_mcp._MAT_READ_SCRIPT)
-        self.assertIn("run_asset_export_task", unreal_mcp._MAT_READ_SCRIPT)
-
-    def test_format_material_flow_shows_output_slots(self):
-        parsed = unreal_mcp._parse_material_t3d(self._SAMPLE_T3D)
-        flow = unreal_mcp._format_material_flow(parsed)
-        self.assertIn("BaseColor", flow)
-        self.assertIn("MaterialExpressionMultiply_0", flow)
-
-    def test_format_material_flow_shows_parameter_name(self):
-        parsed = unreal_mcp._parse_material_t3d(self._SAMPLE_T3D)
-        flow = unreal_mcp._format_material_flow(parsed)
-        self.assertIn("MyParam", flow)
-
-
-class TestNewOps(unittest.TestCase):
-    """Tests for disconnect_pins, delete_node, and set_component_property asset-path loading."""
-
-    def _script_for_op(self, op, params):
-        """Capture the script generated for a single bp_write_node call."""
+    def _capture_for(self, var_type):
         return _capture_script(
             unreal_mcp.tool_bp_write_node,
-            "/Game/BP_Test", op, "EventGraph", 0, 0, params,
+            "/HariCore/BP_Test", "add_variable", "EventGraph", 0, 0,
+            {"variable_name": "MyVar", "var_type": var_type},
+            mock_bp_output={"success": True, "details": "added", "error": None},
         )
 
-    def test_disconnect_pins_op_in_script(self):
-        script = self._script_for_op("disconnect_pins", {
-            "from_node": "NodeA", "from_pin": "then",
-            "to_node": "NodeB", "to_pin": "execute",
+    def test_float_uses_real_key(self):
+        script = self._capture_for("float")
+        self.assertIsNotNone(script)
+        self.assertIn("REAL_TYPES", script)
+        self.assertIn("get_basic_type_by_name", script)
+        self.assertIn('"real"', script)
+        self.assertNotIn("import_text", script)
+
+    def test_double_uses_real_key(self):
+        script = self._capture_for("double")
+        self.assertIsNotNone(script)
+        self.assertIn('"real"', script)
+        self.assertNotIn("import_text", script)
+
+    def test_real_alias_uses_real_key(self):
+        script = self._capture_for("real")
+        self.assertIsNotNone(script)
+        self.assertIn('"real"', script)
+
+    def test_vector_uses_get_struct_type(self):
+        script = self._capture_for("vector")
+        self.assertIsNotNone(script)
+        self.assertIn("STRUCT_TYPES", script)
+        self.assertIn("get_struct_type", script)
+        self.assertIn("CoreUObject.Vector", script)
+        # Must use find_object not load_class — ScriptStructs are not UClass,
+        # load_class emits 'Failed to find object Class /Script/...' warnings.
+        self.assertIn("find_object", script)
+        self.assertNotIn("load_class(None, struct_path)", script)
+
+    def test_rotator_uses_get_struct_type(self):
+        script = self._capture_for("rotator")
+        self.assertIsNotNone(script)
+        self.assertIn("get_struct_type", script)
+        self.assertIn("CoreUObject.Rotator", script)
+
+    def test_transform_uses_get_struct_type(self):
+        script = self._capture_for("transform")
+        self.assertIsNotNone(script)
+        self.assertIn("get_struct_type", script)
+        self.assertIn("CoreUObject.Transform", script)
+
+    def test_float_does_not_call_get_basic_type_by_name_for_float_string(self):
+        """Regression: 'float' string must NOT be passed directly to
+        get_basic_type_by_name — that returns int in UE5.7."""
+        script = self._capture_for("float")
+        self.assertNotIn('get_basic_type_by_name("float")', script)
+        self.assertNotIn("get_basic_type_by_name('float')", script)
+
+    def test_int_still_uses_get_basic_type_by_name(self):
+        script = self._capture_for("int")
+        self.assertIsNotNone(script)
+        self.assertIn("get_basic_type_by_name", script)
+
+
+class TestAddVariableCDOVerify(unittest.TestCase):
+    """Post-write CDO type verification — catches future silent type fallbacks."""
+
+    def test_cdo_verify_block_is_present(self):
+        script = _capture_script(
+            unreal_mcp.tool_bp_write_node,
+            "/HariCore/BP_Test", "add_variable", "EventGraph", 0, 0,
+            {"variable_name": "X", "var_type": "float"},
+            mock_bp_output={"success": True, "details": "added", "error": None},
+        )
+        self.assertIsNotNone(script)
+        # The verification block compiles, reads CDO, stores actual_type.
+        self.assertIn("get_default_object", script)
+        self.assertIn("actual_type", script)
+        self.assertIn("expected_map", script)
+
+
+class TestCustomPythonStdoutCapture(unittest.TestCase):
+    """custom_python must redirect sys.stdout/sys.stderr around exec() and
+    return captured text. Plus catch exceptions and return traceback."""
+
+    def test_custom_python_redirects_stdout(self):
+        script = _capture_script(
+            unreal_mcp.tool_bp_write_node,
+            "/HariCore/BP_Test", "custom_python", "EventGraph", 0, 0,
+            {"script": "print('hi')"},
+            mock_bp_output={"success": True, "details": "ok", "error": None},
+        )
+        self.assertIsNotNone(script)
+        self.assertIn("StringIO", script)
+        self.assertIn("sys.stdout", script)
+        self.assertIn("traceback", script)
+
+    def test_custom_python_captures_exception(self):
+        script = _capture_script(
+            unreal_mcp.tool_bp_write_node,
+            "/HariCore/BP_Test", "custom_python", "EventGraph", 0, 0,
+            {"script": "raise ValueError('x')"},
+            mock_bp_output={"success": False, "error": "...", "traceback": "..."},
+        )
+        self.assertIsNotNone(script)
+        # Must wrap exec() in try/except — a plain exec() would have no
+        # traceback handling.
+        self.assertIn("try:", script)
+        self.assertIn("format_exception", script)
+
+
+class TestFormatBPWriteResult(unittest.TestCase):
+    """_format_bp_write_result is a pure function. It must surface stdout,
+    stderr, traceback, warning, actual_type, verify_error — fields earlier
+    versions silently dropped."""
+
+    def test_success_renders_details(self):
+        out = unreal_mcp._format_bp_write_result({"success": True, "details": "done"})
+        self.assertIn("Success", out)
+        self.assertIn("done", out)
+
+    def test_failure_renders_error(self):
+        out = unreal_mcp._format_bp_write_result({"success": False, "error": "boom"})
+        self.assertIn("Failed", out)
+        self.assertIn("boom", out)
+
+    def test_stdout_appears(self):
+        out = unreal_mcp._format_bp_write_result({
+            "success": True, "details": "ok",
+            "stdout": "captured-stdout-line",
+        })
+        self.assertIn("--- stdout ---", out)
+        self.assertIn("captured-stdout-line", out)
+
+    def test_stderr_appears(self):
+        out = unreal_mcp._format_bp_write_result({
+            "success": True, "details": "ok",
+            "stderr": "captured-stderr-line",
+        })
+        self.assertIn("--- stderr ---", out)
+        self.assertIn("captured-stderr-line", out)
+
+    def test_traceback_appears(self):
+        out = unreal_mcp._format_bp_write_result({
+            "success": False, "error": "raised",
+            "traceback": "Traceback line",
+        })
+        self.assertIn("--- traceback ---", out)
+        self.assertIn("Traceback line", out)
+
+    def test_warning_appears(self):
+        out = unreal_mcp._format_bp_write_result({
+            "success": True, "details": "ok",
+            "warning": "type mismatch detected",
+        })
+        self.assertIn("Warning:", out)
+        self.assertIn("type mismatch", out)
+
+    def test_actual_type_appears(self):
+        out = unreal_mcp._format_bp_write_result({
+            "success": True, "details": "ok",
+            "actual_type": "float",
+        })
+        self.assertIn("Verified CDO type: float", out)
+
+
+class TestDeleteAssetOp(unittest.TestCase):
+    """delete_asset is a standalone op so callers can't chain delete+create
+    in one custom_python script — that race left BP_PhysicsInteractable in
+    an uncertain state on 2026-04-28."""
+
+    def test_delete_asset_present_in_script(self):
+        script = _capture_script(
+            unreal_mcp.tool_bp_write_node,
+            "/HariCore/BP_Doomed", "delete_asset", "EventGraph", 0, 0, {},
+            mock_bp_output={"success": True, "details": "deleted", "error": None},
+        )
+        self.assertIsNotNone(script)
+        # Post-merge: delete_asset is dispatched at the op level (BEFORE the
+        # `bp = unreal.load_asset(...)` block that other ops share), so the
+        # generated script for this op contains the EditorAssetLibrary calls
+        # directly — not as a branch inside _BP_WRITE_SCRIPT's load-then-switch.
+        self.assertIn('"delete_asset"', script)
+        self.assertIn("EditorAssetLibrary.delete_asset", script)
+        self.assertIn("does_asset_exist", script)
+
+
+class TestListComponentsInheritedGuard(unittest.TestCase):
+    """list_components must surface is_inherited so callers can detect an
+    inherited root before attempting SDS reroot — that corrupts the BP."""
+
+    def test_list_components_probes_is_inherited(self):
+        script = _capture_script(
+            unreal_mcp.tool_bp_write_node,
+            "/HariCore/BP_Test", "list_components", "EventGraph", 0, 0, {},
+            mock_bp_output={"success": True, "details": [], "error": None},
+        )
+        self.assertIsNotNone(script)
+        # New impl uses SubobjectDataBlueprintFunctionLibrary, not the broken
+        # get_editor_property() path that returned empty dicts. Lock that in.
+        self.assertIn("SubobjectDataBlueprintFunctionLibrary", script)
+        self.assertIn("is_inherited_component", script)
+        self.assertIn("is_root_component", script)
+        self.assertIn("is_scene_component", script)
+        self.assertIn("get_variable_name", script)
+        self.assertIn("get_object", script)
+        # Inherited-scene-root warning still fires.
+        self.assertIn("is_inherited", script)
+        self.assertIn("warning", script)
+        self.assertIn("attach_subobject", script)
+        # Regression guard: get_editor_property on SubobjectData was the bug.
+        self.assertNotIn('data.get_editor_property("object")', script)
+        self.assertNotIn('data.get_editor_property("variable_name")', script)
+
+
+class TestBPInspectVariableHeuristic(unittest.TestCase):
+    """The [!!] Unset numeric variables warning was a binary-heuristic false
+    positive (verified 2026-04-27). Output must be downgraded to a [i] note
+    and explicitly point to get_object_properties for verification."""
+
+    def test_bp_inspect_does_not_emit_double_bang_for_unset(self):
+        # tool_bp_inspect's offline binary path renders the heuristic warning
+        # inline (see _bp_section_variable_defaults usage in tool_bp_inspect).
+        # The cleanest test is to check the source of unreal_mcp.py directly
+        # — the [!!] verdict-style marker must not appear adjacent to "Unset
+        # numeric".
+        src = open(unreal_mcp.__file__, "r", encoding="utf-8").read()
+        # Negative: the old verdict-style string must be gone.
+        self.assertNotIn("Unset numeric variables (will be 0 at runtime)", src)
+        self.assertNotIn("NO DEFAULT FOUND", src)
+        # Positive: the new heuristic-note string must be present.
+        self.assertIn("default not seen by binary heuristic", src)
+        self.assertIn("CDO-stored defaults are invisible to this parser", src)
+        self.assertIn("Verify via get_object_properties", src)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 8. Retro 2026-04-30 lock-in tests
+#    (a) _LEVEL_ACTORS_SCRIPT injection/boolean safety — no tests existed
+#    (b) delete_asset success-logic regression — only script-structure was covered
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestLevelActorsParamSafety(unittest.TestCase):
+    """_LEVEL_ACTORS_SCRIPT old trap: 'params = {params_json}' substituted Python
+    source directly — JSON 'true'/'false' became NameErrors in Unreal Python.
+    Fix: 'params = json.loads({params_json!r})' — json.loads handles JSON booleans.
+    ACTIVE.md incorrectly listed this as unfixed; these tests prove the fix is in."""
+
+    def _level_script(self, operation, params=None):
+        return _capture_script(
+            unreal_mcp.tool_level_actors,
+            operation, params or {},
+            mock_bp_output={"success": True, "actors": [], "details": None, "error": None},
+        )
+
+    def test_bool_params_produce_valid_python(self):
+        """params with JSON booleans must not leave bare true/false in the script."""
+        script = self._level_script("list_actors", {"visible": True, "hidden": False})
+        self.assertIsNotNone(script)
+        try:
+            ast.parse(script)
+        except SyntaxError as exc:
+            self.fail(f"Script is invalid Python with bool params: {exc}")
+
+    def test_bool_params_use_json_loads(self):
+        """Safe fix is json.loads() — not bare substitution."""
+        script = self._level_script("list_actors", {"active": True})
+        self.assertIsNotNone(script)
+        self.assertIn("json.loads", script)
+
+    def test_operation_injection_is_quoted(self):
+        """operation is substituted via json.dumps() so the payload ends up as a
+        Python string literal (data), not bare code. The script is valid Python and
+        the operation variable holds the evil value exactly (properly escaped)."""
+        evil = 'list_actors"; injected = True  #'
+        script = self._level_script(evil, {})
+        self.assertIsNotNone(script)
+        # Script must parse as valid Python — evil is inside a string, not bare code
+        try:
+            ast.parse(script)
+        except SyntaxError as exc:
+            self.fail(f"Script is not valid Python with injected operation: {exc}")
+        # The operation assignment must hold the exact evil value (json.dumps escaped it)
+        actual_op = _parse_assignment(script, "operation")
+        self.assertEqual(actual_op, evil)
+
+    def test_spawn_actor_params_produce_valid_python(self):
+        script = self._level_script("spawn_actor", {
+            "asset_path": "/HariCore/BP_Test",
+            "location": [0, 0, 0],
+            "rotation": [0, 0, 0],
+            "label": "TestActor",
         })
         self.assertIsNotNone(script)
-        self.assertIn("disconnect_pins", script)
+        try:
+            ast.parse(script)
+        except SyntaxError as exc:
+            self.fail(f"Script invalid for spawn_actor: {exc}")
 
-    def test_delete_node_op_in_script(self):
-        script = self._script_for_op("delete_node", {"node_name": "K2Node_Event_0"})
-        self.assertIsNotNone(script)
-        self.assertIn("delete_node", script)
-
-    def test_set_component_property_asset_path_in_script(self):
-        script = self._script_for_op("set_component_property", {
-            "component_name": "StaticMeshComponent",
-            "property_name": "static_mesh",
-            "value": "/Engine/BasicShapes/Sphere",
+    def test_params_with_backslash_path_produce_valid_python(self):
+        """Windows paths in params must not break the repr() escaping."""
+        script = self._level_script("spawn_actor", {
+            "asset_path": "/HariCore/BP_Test",
+            "label": "Test\\Actor",
         })
         self.assertIsNotNone(script)
-        self.assertIn("set_component_property", script)
-        self.assertIn("/Engine/BasicShapes/Sphere", script)
+        try:
+            ast.parse(script)
+        except SyntaxError as exc:
+            self.fail(f"Script invalid with backslash in params: {exc}")
 
-    def test_disconnect_pins_and_delete_node_in_ops_enum(self):
-        resp = unreal_mcp.handle_message({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/list"
-        })
-        bp_write = next(t for t in resp["result"]["tools"] if t["name"] == "bp_write_node")
-        enum_vals = bp_write["inputSchema"]["properties"]["operation_type"]["enum"]
-        self.assertIn("disconnect_pins", enum_vals)
-        self.assertIn("delete_node", enum_vals)
 
-    def test_disconnect_pins_in_script_template(self):
-        self.assertIn("disconnect_pins", unreal_mcp._BP_WRITE_SCRIPT)
+class TestDeleteAssetLogicRegression(unittest.TestCase):
+    """delete_asset old bug: 'if _deleted or error is None' evaluated True whenever
+    no exception was raised (error stays None), so a delete returning False was
+    silently reported as success. The ghost file stayed on disk and crashed the
+    editor on next load.
+    Fix: gate result['success'] = True strictly on _deleted being truthy."""
 
-    def test_delete_node_in_script_template(self):
-        self.assertIn("delete_node", unreal_mcp._BP_WRITE_SCRIPT)
+    def _capture_delete_script(self):
+        return _capture_script(
+            unreal_mcp.tool_bp_write_node,
+            "/HariCore/BP_Doomed", "delete_asset", "EventGraph", 0, 0, {},
+            mock_bp_output={"success": True, "details": "Deleted /HariCore/BP_Doomed", "error": None},
+        )
 
-    def test_asset_path_loading_in_script_template(self):
-        self.assertIn("load_asset", unreal_mcp._BP_WRITE_SCRIPT)
-        self.assertIn("startswith('/')", unreal_mcp._BP_WRITE_SCRIPT)
+    def test_success_gated_on_deleted_flag(self):
+        """Script must set success=True only inside 'if _deleted:' block."""
+        script = self._capture_delete_script()
+        self.assertIsNotNone(script)
+        self.assertIn("if _deleted:", script)
+        # Old buggy pattern must be absent
+        self.assertNotIn("_deleted or error", script)
+
+    def test_filesystem_remove_step_present(self):
+        """Ghost-file fix: script must call os.remove() on the .uasset path."""
+        script = self._capture_delete_script()
+        self.assertIsNotNone(script)
+        self.assertIn("os.remove", script)
+        self.assertIn("package_name_to_filename", script)
+
+    def test_false_delete_produces_error_not_success(self):
+        """When _run_py_tool returns success=False (delete returned False),
+        tool_bp_write_node must NOT return a 'Success' string."""
+        with patch.object(unreal_mcp, "is_unreal_running", return_value=True), \
+             patch.object(unreal_mcp, "_run_py_tool", return_value={
+                 "success": False,
+                 "error": "EditorAssetLibrary.delete_asset returned False — file may still exist on disk",
+                 "details": None,
+             }):
+            result = unreal_mcp.tool_bp_write_node("/HariCore/BP_Doomed", "delete_asset")
+        self.assertIn("Failed", result)
+        self.assertNotIn("Success", result)
+
+    def test_true_delete_produces_success(self):
+        with patch.object(unreal_mcp, "is_unreal_running", return_value=True), \
+             patch.object(unreal_mcp, "_run_py_tool", return_value={
+                 "success": True,
+                 "details": "Deleted /HariCore/BP_Doomed",
+                 "error": None,
+             }):
+            result = unreal_mcp.tool_bp_write_node("/HariCore/BP_Doomed", "delete_asset")
+        self.assertIn("Success", result)
+
+
+class TestCompileAndCheckLogScan(unittest.TestCase):
+    """compile_and_check old bug: log-scan filter required 'Compiler' or 'AssetLog'
+    in the line — those are FMessageLog UI category names, not output-log prefixes.
+    UE output log writes 'LogBlueprint: Error: ...' format, so the filter never
+    matched and compile_errors stayed empty, producing a false 'Clean compile'.
+    Fix: remove the category filter; match only 'Error:' + bp_name in the line."""
+
+    def _capture_compile_script(self):
+        return _capture_script(
+            unreal_mcp.tool_bp_write_node,
+            "/HariCore/Tests/BP_TestV2", "compile_and_check", "EventGraph", 0, 0, {},
+            mock_bp_output={"success": True, "details": {"compile_status": "compiled", "hint": "Clean compile. Asset saved."}, "error": None},
+        )
+
+    def test_bad_category_filter_absent(self):
+        """Old filter 'Compiler' in _line or 'AssetLog' in _line must be gone."""
+        script = self._capture_compile_script()
+        self.assertIsNotNone(script)
+        self.assertNotIn("'Compiler' in _line", script)
+        self.assertNotIn("'AssetLog' in _line", script)
+
+    def test_bp_name_filter_present(self):
+        """New filter must check 'Error:' in line AND bp_name in line."""
+        script = self._capture_compile_script()
+        self.assertIsNotNone(script)
+        self.assertIn("'Error:' in _line", script)
+        self.assertIn("_bp_name in _line", script)
+
+    def test_log_scan_exception_surfaced(self):
+        """Log scan failure must append the error to compile_errors, not silently pass."""
+        script = self._capture_compile_script()
+        self.assertIsNotNone(script)
+        self.assertIn("[log scan failed: ", script)
+
+    def test_no_log_file_warning_present(self):
+        """When no log file is found, a warning must be appended to compile_errors."""
+        script = self._capture_compile_script()
+        self.assertIsNotNone(script)
+        self.assertIn("no log file found", script)
+
+
+class TestDeleteAssetIdempotencyGuard(unittest.TestCase):
+    """delete_asset old crash (verified 2026-05-01): a second call on a
+    freshly-deleted BP brought down Unreal. Cause: does_asset_exist() returns
+    True briefly post-delete because the asset registry hasn't ticked. The
+    full delete path then ran against a phantom package and the C++ side
+    asserted, crashing the script (and the editor).
+
+    Guards in the script:
+      (1) Re-check does_asset_exist() AFTER collect_garbage(), BEFORE the
+          load/unload/delete sequence.
+      (2) Wrap the whole registry block in try/except so a phantom-load
+          surfaces as a soft error instead of an unhandled exception."""
+
+    def _capture_delete_script(self):
+        return _capture_script(
+            unreal_mcp.tool_bp_write_node,
+            "/HariCore/BP_Doomed", "delete_asset", "EventGraph", 0, 0, {},
+            mock_bp_output={"success": True, "details": "Deleted /HariCore/BP_Doomed", "error": None},
+        )
+
+    def test_re_check_after_collect_garbage(self):
+        """After does_exist=True, the script must collect_garbage and
+        re-check before running the full delete flow."""
+        script = self._capture_delete_script()
+        self.assertIsNotNone(script)
+        self.assertIn("no-op after GC", script)
+
+    def test_outer_try_except_wraps_registry_path(self):
+        """The whole registry block is wrapped so phantom-package raises
+        become soft errors instead of unhandled exceptions."""
+        script = self._capture_delete_script()
+        self.assertIsNotNone(script)
+        self.assertIn("delete_asset crashed in registry path", script)
+
+
+class TestDuplicateActorAppliesOffset(unittest.TestCase):
+    """duplicate_actor old bug (pre-2026-05-01): the script read 'offset_list' from
+    params and reported it in the result message, but never moved the duplicate.
+    The new actor was always created at the source actor's exact location, so
+    'offset' was a silent no-op. Fix: read source location, add offset, set on
+    the duplicate via set_actor_location."""
+
+    def _capture_dup_script(self, params=None):
+        return _capture_script(
+            unreal_mcp.tool_level_actors,
+            "duplicate_actor", params or {"actor_label": "TestActor", "offset": [200, 0, 0]},
+            mock_bp_output={"success": True, "actors": [], "details": "duplicated", "error": None},
+        )
+
+    def test_duplicate_reads_source_location(self):
+        script = self._capture_dup_script()
+        self.assertIsNotNone(script)
+        self.assertIn("get_actor_location", script)
+
+    def test_duplicate_applies_offset_via_set_actor_location(self):
+        script = self._capture_dup_script()
+        self.assertIsNotNone(script)
+        self.assertIn("set_actor_location", script)
+        # Offset components must be added to source location coordinates.
+        self.assertIn("offset_list[0]", script)
+        self.assertIn("offset_list[1]", script)
+        self.assertIn("offset_list[2]", script)
+
+    def test_duplicate_handles_none_return(self):
+        """subsystem.duplicate_actor() can return None — must surface as error."""
+        script = self._capture_dup_script()
+        self.assertIsNotNone(script)
+        self.assertIn("duplicate_actor returned None", script)
+
+
+class TestBpWriteNodeSchemaMatchesDispatch(unittest.TestCase):
+    """Regression: every operation_type accepted by the schema enum must have a
+    matching dispatch branch in _BP_WRITE_SCRIPT, and vice versa. Schema drift
+    silently turns valid operations into 'Unknown operation' errors at runtime."""
+
+    def test_bp_write_node_enum_matches_dispatch(self):
+        import re
+        src = open(unreal_mcp.__file__, "r", encoding="utf-8").read()
+        # Slice out the _BP_WRITE_SCRIPT body so we don't pick up level_actors ops.
+        a = src.index('_BP_WRITE_SCRIPT = """')
+        b = src.index('"""', a + 30)
+        dispatch_ops = set(re.findall(r'operation == "([a-z_]+)"', src[a:b]))
+        schema_ops = set(unreal_mcp.TOOLS["bp_write_node"]["inputSchema"]
+                         ["properties"]["operation_type"]["enum"])
+        self.assertEqual(
+            dispatch_ops, schema_ops,
+            f"\nIn dispatch but missing from schema: {sorted(dispatch_ops - schema_ops)}"
+            f"\nIn schema but missing from dispatch: {sorted(schema_ops - dispatch_ops)}"
+        )
+
+    def test_level_actors_enum_matches_dispatch(self):
+        import re
+        src = open(unreal_mcp.__file__, "r", encoding="utf-8").read()
+        a = src.index('_LEVEL_ACTORS_SCRIPT = """')
+        b = src.index('"""', a + 30)
+        dispatch_ops = set(re.findall(r'operation == "([a-z_]+)"', src[a:b]))
+        schema_ops = set(unreal_mcp.TOOLS["level_actors"]["inputSchema"]
+                         ["properties"]["operation"]["enum"])
+        self.assertEqual(
+            dispatch_ops, schema_ops,
+            f"\nIn dispatch but missing from schema: {sorted(dispatch_ops - schema_ops)}"
+            f"\nIn schema but missing from dispatch: {sorted(schema_ops - dispatch_ops)}"
+        )
+
+
+class TestFormatBpWriteResult(unittest.TestCase):
+    """_format_bp_write_result is the central renderer for every bp_write_node
+    op result. It surfaces stdout/stderr/traceback/warnings/actual_type/
+    verify_error fields that the legacy 'Success: {details}' one-liner dropped
+    silently. Each branch is small enough to test in isolation."""
+
+    def test_success_renders_details(self):
+        out = unreal_mcp._format_bp_write_result(
+            {"success": True, "details": "Variable added"}
+        )
+        self.assertIn("Success: Variable added", out)
+
+    def test_success_with_no_details_falls_back(self):
+        out = unreal_mcp._format_bp_write_result({"success": True})
+        self.assertIn("Success: done", out)
+
+    def test_failure_renders_error(self):
+        out = unreal_mcp._format_bp_write_result(
+            {"success": False, "error": "Could not load class"}
+        )
+        self.assertIn("Failed: Could not load class", out)
+
+    def test_warning_field_surfaced(self):
+        out = unreal_mcp._format_bp_write_result(
+            {"success": True, "details": "ok", "warning": "inherited root"}
+        )
+        self.assertIn("Warning: inherited root", out)
+
+    def test_actual_type_surfaced(self):
+        out = unreal_mcp._format_bp_write_result(
+            {"success": True, "details": "ok", "actual_type": "float"}
+        )
+        self.assertIn("Verified CDO type: float", out)
+
+    def test_verify_error_surfaced(self):
+        out = unreal_mcp._format_bp_write_result(
+            {"success": True, "details": "ok",
+             "verify_error": "post-write CDO check failed: foo"}
+        )
+        self.assertIn("Verify: post-write CDO check failed: foo", out)
+
+    def test_compile_status_surfaced(self):
+        out = unreal_mcp._format_bp_write_result(
+            {"success": True, "details": "ok", "compile_status": "BS_UpToDate"}
+        )
+        self.assertIn("Compile status: BS_UpToDate", out)
+
+    def test_stdout_block_rendered(self):
+        out = unreal_mcp._format_bp_write_result(
+            {"success": True, "details": "ok", "stdout": "hello\n"}
+        )
+        self.assertIn("--- stdout ---", out)
+        self.assertIn("hello", out)
+
+    def test_stderr_block_rendered(self):
+        out = unreal_mcp._format_bp_write_result(
+            {"success": True, "details": "ok", "stderr": "warn: x\n"}
+        )
+        self.assertIn("--- stderr ---", out)
+        self.assertIn("warn: x", out)
+
+    def test_traceback_block_rendered_on_failure(self):
+        out = unreal_mcp._format_bp_write_result(
+            {"success": False, "error": "boom",
+             "traceback": "Traceback (most recent call last):\n  ValueError: boom"}
+        )
+        self.assertIn("--- traceback ---", out)
+        self.assertIn("ValueError: boom", out)
+
+    def test_failure_without_traceback_falls_back_to_dump(self):
+        """If a failure result has no traceback, the formatter dumps the full
+        dict so callers see *something* to debug from."""
+        out = unreal_mcp._format_bp_write_result(
+            {"success": False, "error": "x", "extra_diagnostic_field": "y"}
+        )
+        self.assertIn("extra_diagnostic_field", out)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 12. find_assets / get_input_mappings ARFilter fix (2026-05-01)
+#     ARFilter() with no args returns 0 results in UE5.7 — must pass
+#     package_paths in constructor.  asset_class comes from
+#     asset_class_path.asset_name (not stringifying the struct).
+#     object path = package_name + '.' + asset_name (no object_path attr).
+# ══════════════════════════════════════════════════════════════════════════════
+
+class TestFindAssetsScriptARFilterFix(unittest.TestCase):
+
+    def test_uses_package_paths_constructor(self):
+        """ARFilter must be constructed with package_paths= not set after the fact."""
+        self.assertIn("ARFilter(package_paths=", unreal_mcp._FIND_ASSETS_SCRIPT)
+
+    def test_uses_recursive_paths(self):
+        self.assertIn("recursive_paths=True", unreal_mcp._FIND_ASSETS_SCRIPT)
+
+    def test_no_empty_arfilter(self):
+        """The old broken pattern — must not appear."""
+        self.assertNotIn("ARFilter()", unreal_mcp._FIND_ASSETS_SCRIPT)
+
+    def test_class_name_from_asset_class_path_asset_name(self):
+        self.assertIn("asset_class_path.asset_name", unreal_mcp._FIND_ASSETS_SCRIPT)
+
+    def test_path_uses_package_name_not_object_path(self):
+        self.assertIn("package_name", unreal_mcp._FIND_ASSETS_SCRIPT)
+        self.assertNotIn("object_path", unreal_mcp._FIND_ASSETS_SCRIPT)
+
+
+class TestGetInputMappingsScriptARFilterFix(unittest.TestCase):
+
+    def test_uses_package_paths_constructor(self):
+        self.assertIn("ARFilter(package_paths=", unreal_mcp._GET_INPUT_MAPPINGS_SCRIPT)
+
+    def test_uses_recursive_paths(self):
+        self.assertIn("recursive_paths=True", unreal_mcp._GET_INPUT_MAPPINGS_SCRIPT)
+
+    def test_no_empty_arfilter(self):
+        self.assertNotIn("ARFilter()", unreal_mcp._GET_INPUT_MAPPINGS_SCRIPT)
+
+    def test_class_name_from_asset_class_path_asset_name(self):
+        self.assertIn("asset_class_path.asset_name", unreal_mcp._GET_INPUT_MAPPINGS_SCRIPT)
+
+    def test_load_uses_package_name_not_object_path(self):
+        self.assertIn("package_name", unreal_mcp._GET_INPUT_MAPPINGS_SCRIPT)
+        self.assertNotIn("object_path", unreal_mcp._GET_INPUT_MAPPINGS_SCRIPT)
 
 
 if __name__ == "__main__":

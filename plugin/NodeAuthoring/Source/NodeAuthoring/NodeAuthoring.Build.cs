@@ -6,7 +6,7 @@ public class NodeAuthoring : ModuleRules
 	{
 		PCHUsage = ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs;
 		PublicDependencyModuleNames.AddRange(new string[] {
-			"Core", "CoreUObject", "Engine",
+			"Core", "CoreUObject", "Engine", "Json",
 		});
 		PrivateDependencyModuleNames.AddRange(new string[] {
 			"UnrealEd", "BlueprintGraph", "GraphEditor",

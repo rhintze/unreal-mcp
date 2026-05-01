@@ -206,4 +206,29 @@ public:
 	static bool BlueprintHasComponentClass(
 		UBlueprint* Blueprint,
 		TSubclassOf<UActorComponent> ComponentClass);
+
+	// ── Inspection ───────────────────────────────────────────────────────────
+
+	/** Returns all graph names in a Blueprint as a JSON array of strings.
+	 *  Covers UbergraphPages (EventGraph), FunctionGraphs, and MacroGraphs.
+	 *  Returns "[]" if Blueprint is null. */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring|Inspection")
+	static FString GetGraphNames(UBlueprint* Blueprint);
+
+	/** Returns all nodes in the named graph as a JSON object.
+	 *  Each node includes: name, type, title, x, y, comment, and a pins array
+	 *  where each pin has name, direction, type, optional default_value, and
+	 *  connected_to (array of {node, pin} pairs).
+	 *  GraphName: "EventGraph" for the main graph, function name for others.
+	 *  Returns empty string if Blueprint or graph is not found. */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring|Inspection")
+	static FString GetGraphNodes(UBlueprint* Blueprint, FName GraphName);
+
+	/** Returns the SCS component tree as a JSON array.
+	 *  Each entry: name, class, parent, and transform properties from the
+	 *  component template (relative_location, relative_rotation, relative_scale3d,
+	 *  visible for scene components).
+	 *  Returns "[]" if Blueprint has no SCS (non-Actor Blueprints). */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring|Inspection")
+	static FString GetComponentTree(UBlueprint* Blueprint);
 };

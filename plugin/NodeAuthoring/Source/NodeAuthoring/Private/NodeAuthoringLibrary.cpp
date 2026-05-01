@@ -1,5 +1,10 @@
 #include "NodeAuthoringLibrary.h"
 
+#include "Dom/JsonObject.h"
+#include "Dom/JsonValue.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
+
 #include "K2Node.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_VariableGet.h"
@@ -463,7 +468,7 @@ bool UNodeAuthoringLibrary::ImplementInterface(UBlueprint* Blueprint, const FStr
 
 	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "ImplementIface", "Implement Interface"));
 	Blueprint->Modify();
-	FBlueprintEditorUtils::ImplementNewInterface(Blueprint, FName(*InterfaceClassPath));
+	FBlueprintEditorUtils::ImplementNewInterface(Blueprint, FTopLevelAssetPath(InterfaceClass));
 	return true;
 }
 
@@ -596,4 +601,148 @@ bool UNodeAuthoringLibrary::BlueprintHasComponentClass(
 		}
 	}
 	return false;
+}
+
+// ── Inspection ────────────────────────────────────────────────────────────────
+
+FString UNodeAuthoringLibrary::GetGraphNames(UBlueprint* Blueprint)
+{
+	TArray<TSharedPtr<FJsonValue>> NamesArr;
+	if (Blueprint)
+	{
+		for (UEdGraph* G : Blueprint->UbergraphPages)
+			if (G) NamesArr.Add(MakeShared<FJsonValueString>(G->GetName()));
+		for (UEdGraph* G : Blueprint->FunctionGraphs)
+			if (G) NamesArr.Add(MakeShared<FJsonValueString>(G->GetName()));
+		for (UEdGraph* G : Blueprint->MacroGraphs)
+			if (G) NamesArr.Add(MakeShared<FJsonValueString>(G->GetName()));
+	}
+	FString Output;
+	TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Output);
+	FJsonSerializer::Serialize(NamesArr, Writer);
+	return Output;
+}
+
+FString UNodeAuthoringLibrary::GetGraphNodes(UBlueprint* Blueprint, FName GraphName)
+{
+	if (!Blueprint) return TEXT("");
+
+	UEdGraph* TargetGraph = FindGraphByName(Blueprint, GraphName.ToString());
+	if (!TargetGraph) return TEXT("");
+
+	TArray<TSharedPtr<FJsonValue>> NodesArr;
+	for (UEdGraphNode* Node : TargetGraph->Nodes)
+	{
+		if (!Node) continue;
+
+		TSharedPtr<FJsonObject> NodeObj = MakeShared<FJsonObject>();
+		NodeObj->SetStringField(TEXT("name"), Node->GetName());
+		NodeObj->SetStringField(TEXT("type"), Node->GetClass()->GetName());
+		NodeObj->SetStringField(TEXT("title"), Node->GetNodeTitle(ENodeTitleType::FullTitle).ToString());
+		NodeObj->SetNumberField(TEXT("x"), Node->NodePosX);
+		NodeObj->SetNumberField(TEXT("y"), Node->NodePosY);
+		if (!Node->NodeComment.IsEmpty())
+			NodeObj->SetStringField(TEXT("comment"), Node->NodeComment);
+
+		TArray<TSharedPtr<FJsonValue>> PinsArr;
+		for (UEdGraphPin* Pin : Node->Pins)
+		{
+			if (!Pin || Pin->bHidden) continue;
+
+			TSharedPtr<FJsonObject> PinObj = MakeShared<FJsonObject>();
+			PinObj->SetStringField(TEXT("name"), Pin->PinName.ToString());
+			PinObj->SetStringField(TEXT("direction"), Pin->Direction == EGPD_Input ? TEXT("input") : TEXT("output"));
+			PinObj->SetStringField(TEXT("type"), Pin->PinType.PinCategory.ToString());
+
+			UObject* SubCatObj = Pin->PinType.PinSubCategoryObject.Get();
+			if (SubCatObj)
+				PinObj->SetStringField(TEXT("sub_type"), SubCatObj->GetName());
+
+			if (!Pin->DefaultValue.IsEmpty())
+				PinObj->SetStringField(TEXT("default_value"), Pin->DefaultValue);
+
+			TArray<TSharedPtr<FJsonValue>> ConnArr;
+			for (UEdGraphPin* LinkedPin : Pin->LinkedTo)
+			{
+				if (!LinkedPin || !LinkedPin->GetOwningNode()) continue;
+				TSharedPtr<FJsonObject> ConnObj = MakeShared<FJsonObject>();
+				ConnObj->SetStringField(TEXT("node"), LinkedPin->GetOwningNode()->GetName());
+				ConnObj->SetStringField(TEXT("pin"), LinkedPin->PinName.ToString());
+				ConnArr.Add(MakeShared<FJsonValueObject>(ConnObj));
+			}
+			if (!ConnArr.IsEmpty())
+				PinObj->SetArrayField(TEXT("connected_to"), ConnArr);
+
+			PinsArr.Add(MakeShared<FJsonValueObject>(PinObj));
+		}
+		NodeObj->SetArrayField(TEXT("pins"), PinsArr);
+		NodesArr.Add(MakeShared<FJsonValueObject>(NodeObj));
+	}
+
+	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
+	Result->SetStringField(TEXT("graph"), GraphName.ToString());
+	Result->SetArrayField(TEXT("nodes"), NodesArr);
+
+	FString Output;
+	TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Output);
+	FJsonSerializer::Serialize(Result.ToSharedRef(), Writer);
+	return Output;
+}
+
+FString UNodeAuthoringLibrary::GetComponentTree(UBlueprint* Blueprint)
+{
+	TArray<TSharedPtr<FJsonValue>> ComponentsArr;
+	if (!Blueprint || !Blueprint->SimpleConstructionScript)
+	{
+		FString Output;
+		TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Output);
+		FJsonSerializer::Serialize(ComponentsArr, Writer);
+		return Output;
+	}
+
+	for (USCS_Node* SCSNode : Blueprint->SimpleConstructionScript->GetAllNodes())
+	{
+		if (!SCSNode) continue;
+
+		TSharedPtr<FJsonObject> CompObj = MakeShared<FJsonObject>();
+		CompObj->SetStringField(TEXT("name"), SCSNode->GetVariableName().ToString());
+		CompObj->SetStringField(TEXT("class"), SCSNode->ComponentClass ? SCSNode->ComponentClass->GetName() : TEXT("Unknown"));
+
+		FName ParentName = SCSNode->ParentComponentOrVariableName;
+		CompObj->SetStringField(TEXT("parent"), ParentName.IsNone() ? TEXT("") : ParentName.ToString());
+
+		TSharedPtr<FJsonObject> PropsObj = MakeShared<FJsonObject>();
+		if (USceneComponent* SceneComp = Cast<USceneComponent>(SCSNode->ComponentTemplate))
+		{
+			FVector Loc = SceneComp->GetRelativeLocation();
+			TSharedPtr<FJsonObject> LocObj = MakeShared<FJsonObject>();
+			LocObj->SetNumberField(TEXT("x"), Loc.X);
+			LocObj->SetNumberField(TEXT("y"), Loc.Y);
+			LocObj->SetNumberField(TEXT("z"), Loc.Z);
+			PropsObj->SetObjectField(TEXT("relative_location"), LocObj);
+
+			FRotator Rot = SceneComp->GetRelativeRotation();
+			TSharedPtr<FJsonObject> RotObj = MakeShared<FJsonObject>();
+			RotObj->SetNumberField(TEXT("pitch"), Rot.Pitch);
+			RotObj->SetNumberField(TEXT("yaw"), Rot.Yaw);
+			RotObj->SetNumberField(TEXT("roll"), Rot.Roll);
+			PropsObj->SetObjectField(TEXT("relative_rotation"), RotObj);
+
+			FVector Scale = SceneComp->GetRelativeScale3D();
+			TSharedPtr<FJsonObject> ScaleObj = MakeShared<FJsonObject>();
+			ScaleObj->SetNumberField(TEXT("x"), Scale.X);
+			ScaleObj->SetNumberField(TEXT("y"), Scale.Y);
+			ScaleObj->SetNumberField(TEXT("z"), Scale.Z);
+			PropsObj->SetObjectField(TEXT("relative_scale3d"), ScaleObj);
+
+			PropsObj->SetBoolField(TEXT("visible"), SceneComp->IsVisible());
+		}
+		CompObj->SetObjectField(TEXT("properties"), PropsObj);
+		ComponentsArr.Add(MakeShared<FJsonValueObject>(CompObj));
+	}
+
+	FString Output;
+	TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Output);
+	FJsonSerializer::Serialize(ComponentsArr, Writer);
+	return Output;
 }

@@ -20,6 +20,13 @@ UNREAL_PORT = int(os.environ.get("UNREAL_PORT", "30010"))
 BASE_URL = f"http://localhost:{UNREAL_PORT}/remote"
 
 _PROJECT_ROOT = os.environ.get("UNREAL_PROJECT_ROOT") or os.path.join(os.path.expanduser("~"), ".unreal-mcp", "tmp")
+_FALLBACK_ROOT = os.path.join(os.path.expanduser("~"), ".unreal-mcp", "tmp")
+if _PROJECT_ROOT == _FALLBACK_ROOT:
+    sys.stderr.write(
+        "WARNING: UNREAL_PROJECT_ROOT not set — bp_inspect, list_assets, get_output_log "
+        "will look in ~/.unreal-mcp/tmp/ instead of the project. "
+        "Add UNREAL_PROJECT_ROOT to .mcp.json env block.\n"
+    )
 BP_TEMP_SCRIPT = os.path.join(_PROJECT_ROOT, "Saved", "mcp_temp_script.py")
 BP_TEMP_OUTPUT = os.path.join(_PROJECT_ROOT, "Saved", "mcp_bp_output.json")
 BP_TEMP_OUTPUT_FWD = BP_TEMP_OUTPUT.replace("\\", "/")
@@ -79,10 +86,22 @@ def is_unreal_running() -> bool:
 
 def _run_py_tool(script: str, timeout: int = 20) -> dict | None:
     """Execute a Unreal Python script and return the JSON output file contents."""
+    if os.path.exists(BP_TEMP_OUTPUT):
+        try:
+            os.remove(BP_TEMP_OUTPUT)
+        except Exception:
+            pass
     rc_result = execute_unreal_python(script, timeout=timeout)
     if rc_result is None:
         return None
-    return read_bp_output()
+    output = read_bp_output()
+    if output is None:
+        return {
+            "success": False,
+            "error": "Script did not produce output — likely crashed before json.dump. Check get_output_log for traceback.",
+            "details": None
+        }
+    return output
 
 
 # ── Simple tools ────────────────────────────────────────────────────────────
@@ -690,182 +709,21 @@ def _bp_section_string_literals(strings: list) -> list:
 
 # ── Blueprint inspection tools ───────────────────────────────────────────────
 
-_BP_INSPECT_SCRIPT = """\
-import unreal, json
-
-OUTPUT = r"{output}"
-asset_path = r"{asset_path}"
-
-result = {{
-    "asset_path": asset_path, "name": "", "parent_class": None,
-    "interfaces": [], "variables": [], "functions": [], "events": [],
-    "components": [], "errors": []
-}}
-
-_MISSING = object()
-
-def gep(obj, prop, default=None):
-    try:
-        v = getattr(obj, prop, _MISSING)
-        if v is not _MISSING:
-            return v
-    except Exception:
-        pass
-    try:
-        return obj.get_editor_property(prop)
-    except Exception:
-        return default
-
-try:
-    bp = unreal.load_asset(asset_path)
-    if not bp:
-        result["errors"].append("Could not load: " + asset_path)
-    elif not isinstance(bp, unreal.Blueprint):
-        result["errors"].append("Not a Blueprint: " + bp.get_class().get_name())
-    else:
-        result["name"] = bp.get_name()
-        gen_class = bp.generated_class()
-
-        # Parent class — Asset Registry ParentClass tag
-        try:
-            ar = unreal.AssetRegistryHelpers.get_asset_registry()
-            pkg = asset_path.split(".")[0] if "." in asset_path else asset_path
-            ad = ar.get_asset_by_object_path(pkg + "." + bp.get_name())
-            if not ad.is_valid():
-                ad = ar.get_asset_by_object_path(asset_path)
-            tag_tuple = ad.to_tuple()
-            # tag_tuple: (package_name, package_path, asset_name, asset_class, tags_dict_or_str)
-            # Try to find ParentClass in the tuple
-            for item in tag_tuple:
-                s = str(item)
-                if "ParentClass" in s:
-                    result["errors"].append("tags raw: " + s[:500])
-                    break
-            # Also try get_editor_property on AssetData
-            try:
-                tags = ad.get_editor_property('tags_and_values')
-                result["errors"].append("tags_and_values: " + repr(tags)[:300])
-            except Exception as te:
-                result["errors"].append("tags_and_values ERR: " + str(te))
-        except Exception as e:
-            result["errors"].append("parent_class asset_registry: " + str(e))
-
-        # Interfaces — no reliable Python API in UE5.5; skip gracefully
-
-        # Variables — note limitation; CDO dir approach only returns Python API methods, not BP vars
-        result["errors"].append("variables: BP variable names not accessible via UE5.5 Python API")
-
-        # Test undocumented BlueprintEditorLibrary methods that may exist despite not in dir()
-        try:
-            eg = unreal.BlueprintEditorLibrary.find_event_graph(bp)
-            if eg:
-                nodes = unreal.BlueprintEditorLibrary.get_graph_nodes(eg)
-                result["errors"].append("get_graph_nodes on EventGraph: " + str(len(list(nodes))) + " nodes")
-            else:
-                result["errors"].append("get_graph_nodes: no EventGraph")
-        except AttributeError as ae:
-            result["errors"].append("get_graph_nodes AttributeError: " + str(ae))
-        except Exception as e:
-            result["errors"].append("get_graph_nodes error: " + str(e))
-
-        try:
-            graphs = unreal.BlueprintEditorLibrary.get_blueprint_function_graphs(bp)
-            result["errors"].append("get_blueprint_function_graphs: " + str(len(list(graphs))) + " graphs")
-        except AttributeError as ae:
-            result["errors"].append("get_blueprint_function_graphs AttributeError: " + str(ae))
-        except Exception as e:
-            result["errors"].append("get_blueprint_function_graphs error: " + str(e))
-
-        try:
-            egraphs = unreal.BlueprintEditorLibrary.get_blueprint_event_graphs(bp)
-            result["errors"].append("get_blueprint_event_graphs: " + str(len(list(egraphs))) + " graphs")
-        except AttributeError as ae:
-            result["errors"].append("get_blueprint_event_graphs AttributeError: " + str(ae))
-        except Exception as e:
-            result["errors"].append("get_blueprint_event_graphs error: " + str(e))
-
-        try:
-            bp_vars = unreal.BlueprintEditorLibrary.get_blueprint_variables(bp)
-            result["errors"].append("get_blueprint_variables: " + str(len(list(bp_vars))) + " vars, first=" + str(list(bp_vars)[:2]))
-        except AttributeError as ae:
-            result["errors"].append("get_blueprint_variables AttributeError: " + str(ae))
-        except Exception as e:
-            result["errors"].append("get_blueprint_variables error: " + str(e))
-
-        # Functions — no graph enumeration API in UE5.5 Python
-        # find_graph(bp, name) works for known names but can't enumerate all
-        result["errors"].append("functions: enumeration not available (UE5.5 Python limitation)")
-
-        # Components — SCS not accessible on Blueprint or generated class in UE5.5 Python
-        result["errors"].append("components: SimpleConstructionScript not accessible in UE5.5 Python")
-
-except Exception as e:
-    result["errors"].append("top-level: " + str(e))
-
-with open(OUTPUT, "w") as fh:
-    json.dump(result, fh, indent=2, default=str)
-unreal.log("MCP_BP_INSPECT: done -> " + OUTPUT)
-"""
-
-
-def _format_bp_inspect(data: dict) -> str:
-    lines = []
-    lines.append(f"Blueprint: {data.get('name', '?')}")
-    lines.append(f"Asset:     {data.get('asset_path', '?')}")
-    if data.get("parent_class"):
-        lines.append(f"Parent:    {data['parent_class']}")
-
-    if data.get("interfaces"):
-        lines.append("\nInterfaces:")
-        for i in data["interfaces"]:
-            lines.append(f"  • {i}")
-
-    if data.get("variables"):
-        lines.append("\nVariables (Blueprint-defined):")
-        lines.append(f"  {'Name':<28} {'Type':<22} {'Category':<16} {'Default':<12} Flags")
-        lines.append("  " + "─" * 88)
-        for v in data["variables"]:
-            flags = []
-            if v.get("instance_editable"):
-                flags.append("editable")
-            if v.get("bp_read_only"):
-                flags.append("read-only")
-            default = str(v.get("default_value") or "")[:10]
-            cat = str(v.get("category") or "")[:14]
-            lines.append(f"  {v['name']:<28} {v['type']:<22} {cat:<16} {default:<12} {', '.join(flags)}")
-    else:
-        lines.append("\nVariables: (none)")
-
-    if data.get("functions"):
-        lines.append("\nFunctions:")
-        for f in data["functions"]:
-            ins = ", ".join(f"{p['name']}: {p['type']}" for p in f.get("inputs", []))
-            outs = ", ".join(f"{p['name']}: {p['type']}" for p in f.get("outputs", []))
-            sig = f"  • {f['name']}({ins})"
-            if outs:
-                sig += f" → {outs}"
-            if f.get("error"):
-                sig += f"  [!{f['error']}]"
-            lines.append(sig)
-    else:
-        lines.append("\nFunctions: (none)")
-
-    if data.get("events"):
-        lines.append("\nEvents:")
-        for e in data["events"]:
-            lines.append(f"  • {e}")
-
-    if data.get("components"):
-        lines.append("\nComponents:")
-        for c in data["components"]:
-            lines.append(f"  • {c['name']:<30} {c['class']}")
-
-    if data.get("errors"):
-        lines.append("\nPartial errors (some data may be missing):")
-        for e in data["errors"]:
-            lines.append(f"  ! {e}")
-
-    return "\n".join(lines)
+def _detect_ai_asset_class(fpath: str, raw: bytes) -> str | None:
+    """Identify BehaviorTree / BlackboardData assets from the .uasset file.
+    Returns 'BehaviorTree', 'BlackboardData', or None."""
+    name = os.path.basename(fpath)
+    has_bt_module = b'/Script/AIModule' in raw
+    bt_fingerprints = (b'BTComposite', b'BTDecorator', b'BTService', b'BTTask')
+    if name.startswith('BT_') and has_bt_module and any(fp in raw for fp in bt_fingerprints):
+        return 'BehaviorTree'
+    if name.startswith('BB_') and has_bt_module and b'BlackboardKeyType_' in raw:
+        return 'BlackboardData'
+    if has_bt_module and any(fp in raw for fp in bt_fingerprints) and not name.startswith('BB_'):
+        return 'BehaviorTree'
+    if has_bt_module and b'BlackboardKeyType_' in raw and not any(fp in raw for fp in bt_fingerprints):
+        return 'BlackboardData'
+    return None
 
 
 def tool_bp_inspect(asset_path: str) -> str:
@@ -879,8 +737,22 @@ def tool_bp_inspect(asset_path: str) -> str:
         )
 
     raw = open(fpath, 'rb').read()
-    strings = _bp_extract_strings(raw)
     mtime = datetime.datetime.fromtimestamp(os.path.getmtime(fpath))
+
+    # Early-exit on BT / BB — string dump on those mixes auto-generated
+    # decorator labels with real names and has caused fabricated diagnoses.
+    ai_class = _detect_ai_asset_class(fpath, raw)
+    if ai_class:
+        tool = 'bt_inspect' if ai_class == 'BehaviorTree' else 'bb_inspect'
+        return (
+            f"Asset:    {asset_path}\n"
+            f"Class:    {ai_class}\n"
+            f"Modified: {mtime}\n\n"
+            f"bp_inspect intentionally skipped on {ai_class} assets. "
+            f"Use {tool} (preferred) or a screenshot."
+        )
+
+    strings = _bp_extract_strings(raw)
 
     lines = []
     lines.append(f"Blueprint: {os.path.basename(fpath).replace('.uasset', '')}")
@@ -904,7 +776,7 @@ def tool_bp_inspect(asset_path: str) -> str:
         if label in var_confirmed:
             default_str = f"  = {var_confirmed[label]}"
         elif label in var_unset:
-            default_str = "  !! NO DEFAULT FOUND"
+            default_str = "  (default not seen by binary heuristic)"
         lines.append(f"  {code:<32} '{label}'{default_str}")
     extra = [t for t in tokens if t not in pairs and t not in funcs]
     if extra:
@@ -912,9 +784,19 @@ def tool_bp_inspect(asset_path: str) -> str:
         for t in extra[:20]:
             lines.append(f"    {t}")
     if var_unset:
-        lines.append(f"\n  [!!] Unset numeric variables (will be 0 at runtime):")
+        # Heuristic only sees FBPVariableDescription defaults; CDO-stored
+        # defaults are invisible to this parser. False positives confirmed
+        # 2026-04-27 — do NOT phrase as a verdict.
+        lines.append(f"\n  [i] Numeric vars whose defaults the binary heuristic could not detect:")
         for label in var_unset:
             lines.append(f"       '{label}'")
+        lines.append("       ^ NOT a verdict that the value is 0. CDO-stored defaults are invisible to this parser.")
+        # Resolve CDO path so the user/agent can copy-paste it into get_object_properties.
+        try:
+            _bp_short = asset_path.rsplit("/", 1)[-1]
+            lines.append(f"       Verify via get_object_properties on {asset_path}.Default__{_bp_short}_C")
+        except Exception:
+            lines.append("       Verify via get_object_properties on <asset_path>.Default__<BP_name>_C")
 
     # Interfaces
     ifaces = _bp_grep_tokens(raw, r'^BPI_')
@@ -979,6 +861,267 @@ def tool_bp_inspect(asset_path: str) -> str:
     return "\n".join(lines)
 
 
+# ── BehaviorTree / Blackboard inspection ──────────────────────────────────────
+
+_BT_NODE_PREFIXES = ('BTComposite_', 'BTDecorator_', 'BTService_', 'BTTask_')
+
+_BT_DIAG_PROPS = (
+    'ObserverAborts', 'FlowAbortMode',
+    'FlowAbortsSelf', 'FlowAbortsLowerPriority',
+    'bInverseCondition', 'bNotifyBecomeRelevant', 'bNotifyCeaseRelevant',
+    'bNotifyTick', 'bNotifyOnSearch',
+    'NotifyObserver',
+    'Interval', 'RandomDeviation',
+    'BlackboardKey', 'EnumName', 'EnumValue',
+    'KeySelector', 'BasisKey',
+    'NodeName', 'AcceptableRadius',
+    'TargetActor', 'TargetLocation',
+    'EQSQueryTemplate', 'RunMode',
+)
+
+_BT_ENUM_VALUES = (
+    'OnResultChange', 'OnValueChange',
+    'EBTFlowAbortMode::None', 'EBTFlowAbortMode::LowerPriority',
+    'EBTFlowAbortMode::Self', 'EBTFlowAbortMode::Both',
+    'LowerPriority',
+    'Both', 'Self',
+)
+
+
+def _bt_extract_node_classes(raw: bytes) -> list:
+    pattern = (
+        r'^(BTComposite_[A-Za-z0-9_]+'
+        r'|BTDecorator_[A-Za-z0-9_]+'
+        r'|BTService_[A-Za-z0-9_]+'
+        r'|BTTask_[A-Za-z0-9_]+)$'
+    )
+    return _bp_grep_tokens(raw, pattern)
+
+
+def _bt_extract_diag_props_present(raw: bytes) -> list:
+    return [p for p in _BT_DIAG_PROPS if p.encode() in raw]
+
+
+def _bt_extract_enum_values_present(raw: bytes) -> list:
+    return [v for v in _BT_ENUM_VALUES if v.encode() in raw]
+
+
+def _bt_extract_blackboard_keys_referenced(raw: bytes, bb_keys: set | None = None) -> list:
+    strings = [s for _, s in _bp_extract_strings(raw)]
+    if bb_keys:
+        return sorted(k for k in bb_keys if k in strings)
+    candidates = set()
+    for s in strings:
+        if (3 < len(s) < 40 and ' ' not in s and s[0].isupper()
+                and not s.startswith(_BT_NODE_PREFIXES)
+                and not s.startswith(('K2Node', 'CallFunc', 'BB_', 'BT_', 'BP_', '/'))
+                and re.match(r'^[A-Z][A-Za-z0-9_]+$', s)):
+            candidates.add(s)
+    return sorted(candidates)
+
+
+def _bt_extract_asset_refs(raw: bytes) -> list:
+    strings = _bp_extract_strings(raw)
+    return sorted({s for _, s in strings
+                   if s.startswith('/') and '/' in s[1:]
+                   and not s.startswith(('/Script/', '/Engine/'))})
+
+
+def _bt_pair_props_with_values(raw: bytes) -> list:
+    strings = _bp_extract_strings(raw)
+    enum_set = set(_BT_ENUM_VALUES)
+    prop_set = set(_BT_DIAG_PROPS)
+    pairs = []
+    for i, (_, s) in enumerate(strings):
+        if s not in prop_set:
+            continue
+        for j in range(i + 1, min(i + 6, len(strings))):
+            _, candidate = strings[j]
+            if candidate in prop_set:
+                break
+            if candidate in enum_set:
+                pairs.append((s, candidate)); break
+            if re.match(r'^-?\d+(\.\d+)?$', candidate):
+                pairs.append((s, candidate)); break
+            if candidate in ('true', 'false', 'True', 'False'):
+                pairs.append((s, candidate)); break
+    return pairs
+
+
+def tool_bt_inspect(asset_path: str) -> str:
+    """Offline binary inventory of a BehaviorTree .uasset."""
+    fpath = _bp_find_asset_file(asset_path)
+    if not fpath:
+        return f"Asset file not found for: {asset_path}\nTip: use list_assets to verify the path."
+    raw = open(fpath, 'rb').read()
+    mtime = datetime.datetime.fromtimestamp(os.path.getmtime(fpath))
+    detected = _detect_ai_asset_class(fpath, raw)
+    if detected != 'BehaviorTree':
+        return (
+            f"Asset {asset_path} does not look like a BehaviorTree "
+            f"(detected: {detected or 'Blueprint/other'}). Use bp_inspect or bb_inspect."
+        )
+
+    nodes = _bt_extract_node_classes(raw)
+    diag_props = _bt_extract_diag_props_present(raw)
+    enum_vals = _bt_extract_enum_values_present(raw)
+    pairs = _bt_pair_props_with_values(raw)
+    refs = _bt_extract_asset_refs(raw)
+
+    bb_path = next((r for r in refs if '/BB_' in r or r.endswith('BlackboardData')), None)
+    bb_keys: set | None = None
+    if bb_path:
+        bb_fpath = _bp_find_asset_file(bb_path)
+        if bb_fpath and os.path.exists(bb_fpath):
+            try:
+                bb_raw = open(bb_fpath, 'rb').read()
+                if _detect_ai_asset_class(bb_fpath, bb_raw) == 'BlackboardData':
+                    bb_keys = set(_bb_extract_keys(bb_raw))
+            except Exception:
+                pass
+
+    bb_refs = _bt_extract_blackboard_keys_referenced(raw, bb_keys)
+
+    composites = [n for n in nodes if n.startswith('BTComposite_')]
+    decorators = [n for n in nodes if n.startswith('BTDecorator_')]
+    services = [n for n in nodes if n.startswith('BTService_')]
+    tasks = [n for n in nodes if n.startswith('BTTask_')]
+
+    lines = [
+        f"BehaviorTree: {os.path.basename(fpath).replace('.uasset','')}",
+        f"Asset:    {asset_path}",
+        f"Modified: {mtime}",
+    ]
+    if bb_path: lines.append(f"Blackboard: {bb_path}")
+
+    for label, items in (("Composites", composites), ("Decorators", decorators),
+                         ("Services", services), ("Tasks", tasks)):
+        lines.append(f"\n{label} ({len(items)}):")
+        for n in items: lines.append(f"  {n}")
+        if not items: lines.append("  (none)")
+
+    if diag_props:
+        lines.append(f"\nDiagnostic properties present ({len(diag_props)}):")
+        for p in diag_props: lines.append(f"  {p}")
+    if enum_vals:
+        lines.append(f"\nEnum values referenced ({len(enum_vals)}):")
+        for v in enum_vals: lines.append(f"  {v}")
+    if pairs:
+        lines.append(f"\nBest-effort property -> value pairs (proximity-based, NOT authoritative):")
+        for prop, val in pairs: lines.append(f"  {prop:<32} ~= {val}")
+    if bb_refs:
+        label = "Blackboard keys referenced" if bb_keys else "Blackboard-key candidates"
+        lines.append(f"\n{label} ({len(bb_refs)}):")
+        for k in bb_refs: lines.append(f"  {k}")
+    if refs:
+        lines.append(f"\nAsset References ({len(refs)}):")
+        for r in refs: lines.append(f"  {r}")
+
+    lines.extend([
+        "", "-" * 60,
+        "LIMITS -- read this before drawing conclusions:",
+        "  * Tree structure (parent/child, sibling order) is NOT reconstructed.",
+        "  * Property -> value pairs are proximity-based and may misalign.",
+        "  * Decorator-to-composite binding is NOT shown.",
+        "  * For exact wiring or to confirm a specific decorator's settings,",
+        "    request a screenshot of the BT graph.",
+    ])
+    return "\n".join(lines)
+
+
+_BB_KEY_TYPE_PREFIX = 'BlackboardKeyType_'
+
+_BB_STRUCTURAL_NAMES = frozenset({
+    'Actor', 'ArrayProperty', 'BaseClass', 'BlackboardData', 'BlackboardEntry',
+    'BoolProperty', 'Class', 'EntryCategory', 'EntryDescription', 'EntryName',
+    'EnumType', 'KeyType', 'Keys', 'MetaData', 'NameProperty', 'NativeClass',
+    'None', 'ObjectProperty', 'Package', 'PackageLocalizationNamespace',
+    'PackageMetaData', 'Reference', 'States', 'StrProperty', 'StructProperty',
+    'UserDefinedEnum', 'CharacterMovementComponent', 'LyraCharacter',
+    'Movement', 'MovementComponent',
+})
+
+_BB_HEX_BLOB_RE = re.compile(r'^[0-9A-F]{16,}$')
+
+
+def _bb_extract_candidate_keys(raw: bytes) -> list:
+    strings = [s for _, s in _bp_extract_strings(raw)]
+    out, seen = [], set()
+    for s in strings:
+        if s in seen: continue
+        if not (3 < len(s) < 60) or ' ' in s: continue
+        if not re.match(r'^[A-Z][A-Za-z0-9_]+$', s): continue
+        if s in _BB_STRUCTURAL_NAMES: continue
+        if s.endswith('Property'): continue
+        if s.startswith(('BB_', 'BT_', 'BP_', 'Enum_', 'BlackboardKeyType_')): continue
+        if _BB_HEX_BLOB_RE.match(s): continue
+        out.append(s); seen.add(s)
+    return sorted(out)
+
+
+def _bb_extract_key_type_classes(raw: bytes) -> list:
+    strings = {s for _, s in _bp_extract_strings(raw)}
+    return sorted(s for s in strings if s.startswith(_BB_KEY_TYPE_PREFIX))
+
+
+def _bb_extract_keys(raw: bytes) -> list:
+    return _bb_extract_candidate_keys(raw)
+
+
+def tool_bb_inspect(asset_path: str) -> str:
+    """Offline binary inventory of a BlackboardData .uasset."""
+    fpath = _bp_find_asset_file(asset_path)
+    if not fpath:
+        return f"Asset file not found for: {asset_path}"
+    raw = open(fpath, 'rb').read()
+    mtime = datetime.datetime.fromtimestamp(os.path.getmtime(fpath))
+    detected = _detect_ai_asset_class(fpath, raw)
+    if detected != 'BlackboardData':
+        return (
+            f"Asset {asset_path} does not look like BlackboardData "
+            f"(detected: {detected or 'Blueprint/other'}). Use bp_inspect or bt_inspect."
+        )
+
+    candidates = _bb_extract_candidate_keys(raw)
+    key_types = _bb_extract_key_type_classes(raw)
+    refs = _bt_extract_asset_refs(raw)
+    parent_bb = next((r for r in refs if '/BB_' in r and r != asset_path), None)
+
+    lines = [
+        f"Blackboard: {os.path.basename(fpath).replace('.uasset','')}",
+        f"Asset:    {asset_path}",
+        f"Modified: {mtime}",
+    ]
+    if parent_bb: lines.append(f"Parent:   {parent_bb}")
+
+    lines.append(f"\nCandidate keys ({len(candidates)}) -- own + inherited, NOT type-paired:")
+    if candidates:
+        for k in candidates: lines.append(f"  {k}")
+    else:
+        lines.append("  (none extracted)")
+
+    lines.append(f"\nKeyType classes referenced ({len(key_types)}):")
+    if key_types:
+        for kt in key_types: lines.append(f"  {kt}")
+    else:
+        lines.append("  (none)")
+
+    if refs:
+        lines.append(f"\nAsset References ({len(refs)}):")
+        for r in refs: lines.append(f"  {r}")
+
+    lines.extend([
+        "", "-" * 60,
+        "LIMITS -- read before drawing conclusions:",
+        "  * Key -> Type binding is NOT reconstructed (name table is sorted alphabetically,",
+        "    not in serialization order). Use a screenshot to confirm types.",
+        "  * Instance-sync flag per key is NOT shown.",
+        "  * Parent-blackboard inherited keys appear alongside own keys, not de-duplicated.",
+        "  * Enum-key -> enum-asset binding is in Asset References (above), not paired to the key.",
+    ])
+    return "\n".join(lines)
+
+
 # ── Blueprint graph tools ────────────────────────────────────────────────────
 
 _BP_READ_SCRIPT = """\
@@ -1007,6 +1150,13 @@ else:
             result["errors"].append("Exporter.run_asset_export_task returned False")
     except Exception as e:
         result["errors"].append("Export: " + str(e))
+
+    try:
+        func_graphs = unreal.BlueprintEditorLibrary.get_blueprint_function_graphs(bp)
+        if func_graphs:
+            result["function_graphs"] = [g.get_name() for g in func_graphs]
+    except Exception as _fe:
+        result["errors"].append("get_blueprint_function_graphs: " + str(_fe))
 
 with open(OUTPUT, "w") as fh:
     json.dump(result, fh, indent=2, default=str)
@@ -1421,12 +1571,15 @@ _BP_WRITE_SCRIPT = """\
 import unreal, json
 
 OUTPUT = r"{output}"
+PARAMS = r"{params_file}"
 asset_path = {asset_path}
 graph_name = {graph_name}
 operation = {operation_type}
 node_x = {node_x}
 node_y = {node_y}
-params = json.loads({params_json!r})
+
+with open(PARAMS, "r", encoding="utf-8") as _pf:
+    params = json.load(_pf)
 
 result = {{"success": False, "details": None, "error": None}}
 
@@ -1526,24 +1679,100 @@ try:
                 result["error"] = "create_asset returned None for InputMappingContext"
 
     elif operation == "delete_asset":
-        _deleted = False
+        # Standalone op — DO NOT chain with create_bp in one custom_python
+        # script, the asset registry needs a tick to settle.
+        #
+        # Safe sequence (verified 2026-04-30): save → collect_garbage →
+        # unload_packages → delete_asset. Skipping any of these while the BP
+        # has a live GCObjectReferencer reference causes ForceDeleteObjects to
+        # fail with an ensure and leaves the package corrupt.
+        #
+        # Idempotency: a second delete on the same path is supposed to be a
+        # no-op (`Asset did not exist`), but does_asset_exist() can briefly
+        # return True post-delete because the asset registry hasn't ticked.
+        # If we then run the full delete flow against the phantom package, the
+        # editor crashes (verified 2026-05-01 — second delete_asset call on a
+        # freshly-deleted BP brought down Unreal). Two-step guard:
+        #   (a) re-check does_asset_exist() AFTER collect_garbage to flush
+        #       stale entries BEFORE we touch EditorAssetLibrary.delete_asset.
+        #   (b) wrap the whole thing in try/except so a phantom-load-asset
+        #       never raises out of the script (script crash = editor crash).
         try:
-            _deleted = bool(unreal.EditorAssetLibrary.delete_asset(asset_path))
-        except Exception:
-            pass
-        # Also delete autosave files so the UPackage is released by the autosave system.
+            if unreal.EditorAssetLibrary.does_asset_exist(asset_path):
+                # Flush stale registry first — this catches the
+                # already-deleted-but-not-yet-ticked case before we proceed.
+                try:
+                    unreal.SystemLibrary.collect_garbage()
+                except Exception:
+                    pass
+                if not unreal.EditorAssetLibrary.does_asset_exist(asset_path):
+                    result["success"] = True
+                    result["details"] = "Asset did not exist (no-op after GC): " + asset_path
+                else:
+                    # Step 1: load + save to clear the dirty flag (required for unload).
+                    _bp_ref = unreal.load_asset(asset_path)
+                    if _bp_ref:
+                        try:
+                            unreal.EditorAssetLibrary.save_loaded_asset(_bp_ref)
+                        except Exception:
+                            pass
+                        _pkg = _bp_ref.get_outermost()
+                        _bp_ref = None  # release Python reference before GC
+                    else:
+                        _pkg = unreal.find_package(asset_path)
+                    # Step 2: collect garbage to release Python-side refs.
+                    try:
+                        unreal.SystemLibrary.collect_garbage()
+                    except Exception:
+                        pass
+                    # Step 3: unload the package (only works if the package is clean).
+                    if _pkg:
+                        try:
+                            unreal.EditorLoadingAndSavingUtils.unload_packages([_pkg])
+                        except Exception:
+                            pass
+                    # Step 4: delete from registry.
+                    _deleted = False
+                    try:
+                        _deleted = bool(unreal.EditorAssetLibrary.delete_asset(asset_path))
+                    except Exception as _de:
+                        result["error"] = "delete_asset raised: " + str(_de)
+                    if _deleted:
+                        result["success"] = True
+                        result["details"] = "Deleted " + asset_path
+                        # Step 5: also remove the .uasset file from disk — EditorAssetLibrary
+                        # sometimes deregisters from the AssetRegistry but leaves the file,
+                        # causing ghost assets that crash on load (verified 2026-04-30).
+                        import os as _os2
+                        try:
+                            _disk_path = unreal.Paths.package_name_to_filename(asset_path, '.uasset')
+                            if _disk_path and _os2.path.exists(_disk_path):
+                                _os2.remove(_disk_path)
+                        except Exception:
+                            pass  # non-fatal: registry delete already succeeded
+                    elif not result.get("error"):
+                        result["error"] = "EditorAssetLibrary.delete_asset returned False — file may still exist on disk"
+            else:
+                result["success"] = True
+                result["details"] = "Asset did not exist (no-op): " + asset_path
+        except Exception as _de_outer:
+            # Phantom packages and stale registry entries can raise C++-side
+            # asserts that surface as Python exceptions. Convert to a soft
+            # error rather than letting it propagate (which crashes the
+            # script and, on phantoms, can take the editor with it).
+            result["error"] = "delete_asset crashed in registry path: " + str(_de_outer)
+        # Clear autosave files so the UPackage is released by the autosave system.
         _parts = [p for p in asset_path.split('/') if p]
-        _an = _parts[-1]
-        _proj_dir = unreal.SystemLibrary.get_project_directory()
-        _autosave_dir = _proj_dir + 'Saved/Autosaves/' + '/'.join(_parts[:-1]) + '/'
-        import glob as _g, os as _os
-        for _af in _g.glob(_autosave_dir + _an + '_Auto*.uasset'):
-            try:
-                _os.remove(_af)
-            except Exception:
-                pass
-        result["success"] = True
-        result["details"] = ("Deleted: " if _deleted else "Not found (nothing to delete): ") + asset_path
+        if _parts:
+            _an = _parts[-1]
+            _proj_dir = unreal.SystemLibrary.get_project_directory()
+            _autosave_dir = _proj_dir + 'Saved/Autosaves/' + '/'.join(_parts[:-1]) + '/'
+            import glob as _g, os as _os
+            for _af in _g.glob(_autosave_dir + _an + '_Auto*.uasset'):
+                try:
+                    _os.remove(_af)
+                except Exception:
+                    pass
 
     else:
         bp = unreal.load_asset(asset_path)
@@ -1555,8 +1784,18 @@ try:
 
         elif operation == "compile":
             unreal.BlueprintEditorLibrary.compile_blueprint(bp)
+            try:
+                bp_status = str(bp.get_editor_property('status'))
+                if 'Error' in bp_status or 'error' in bp_status:
+                    result["compile_status"] = bp_status
+                    result["warning"] = "Compilation finished with errors. Status: " + bp_status
+                else:
+                    result["compile_status"] = bp_status
+            except Exception as _ce:
+                result["compile_status_error"] = str(_ce)
             result["success"] = True
             result["details"] = "Blueprint compiled."
+            unreal.EditorAssetLibrary.save_loaded_asset(bp)
 
         elif operation == "add_function":
             func_name = params.get("function_name", "NewFunction")
@@ -1564,6 +1803,7 @@ try:
             if new_graph:
                 result["success"] = True
                 result["details"] = f"Function '{{func_name}}' added."
+                unreal.EditorAssetLibrary.save_loaded_asset(bp)
             else:
                 result["error"] = f"add_function_graph returned None for '{{func_name}}'"
 
@@ -1592,6 +1832,8 @@ try:
                             result["details"] = f"Function '{{func_name}}' removed."
                         except Exception as _e2:
                             result["error"] = f"remove_function_graph failed: {{_e2}}"
+            if result.get("success"):
+                unreal.EditorAssetLibrary.save_loaded_asset(bp)
 
         elif operation == "rename_function":
             old_name = params.get("old_name", "")
@@ -1611,13 +1853,25 @@ try:
                     unreal.BlueprintEditorLibrary.rename_graph(bp, graph, new_name)
                     result["success"] = True
                     result["details"] = f"Graph '{{old_name}}' renamed to '{{new_name}}'."
+                    unreal.EditorAssetLibrary.save_loaded_asset(bp)
 
         elif operation == "add_variable":
             var_name = params.get("variable_name", "NewVar")
             var_type_str = params.get("var_type", "bool").lower()
             is_array = bool(params.get("is_array", False))
-            BASIC_TYPES = ["bool", "int", "float", "double", "string", "name", "text",
-                           "vector", "rotator", "transform"]
+            # UE5.7 get_basic_type_by_name silently returns int for any string it
+            # doesn't recognise (verified via editor log warnings "Primitive type:
+            # X not recognized, defaulting to int" for: float, double, vector,
+            # rotator, transform, int8, int16, uint8). Tested working strings:
+            #   real   → PinCategory="real",PinSubCategory="double"  (float in BP)
+            #   struct → via get_struct_type(find_object(None, struct_path))
+            BASIC_TYPES = ["bool", "int", "int64", "string", "name", "text"]
+            REAL_TYPES = {{"float", "double", "real"}}
+            STRUCT_TYPES = {{
+                "vector":    "/Script/CoreUObject.Vector",
+                "rotator":   "/Script/CoreUObject.Rotator",
+                "transform": "/Script/CoreUObject.Transform",
+            }}
             if var_type_str in BASIC_TYPES:
                 pin_type = unreal.BlueprintEditorLibrary.get_basic_type_by_name(var_type_str)
                 if is_array:
@@ -1628,17 +1882,40 @@ try:
                 result["details"] = f"Variable '{{var_name}}' ({{var_type_str}}{{suffix}}) added." if ok else None
                 if not ok:
                     result["error"] = "add_member_variable returned False"
-            elif var_type_str == "int64":
-                ok = unreal.BlueprintEditorLibrary.add_member_variable(bp, var_name, unreal.BlueprintVariableType.INT64)
+            elif var_type_str in REAL_TYPES:
+                real_pin = unreal.BlueprintEditorLibrary.get_basic_type_by_name("real")
+                if is_array:
+                    real_pin = unreal.BlueprintEditorLibrary.get_array_type(real_pin)
+                ok = unreal.BlueprintEditorLibrary.add_member_variable(bp, var_name, real_pin)
+                suffix = " array" if is_array else ""
                 result["success"] = bool(ok)
-                result["details"] = f"Variable '{{var_name}}' (int64) added." if ok else None
+                result["details"] = f"Variable '{{var_name}}' (double{{suffix}}) added." if ok else None
                 if not ok:
                     result["error"] = "add_member_variable returned False"
+            elif var_type_str in STRUCT_TYPES:
+                struct_path = STRUCT_TYPES[var_type_str]
+                # ScriptStructs are not UClass — load_class() fails and emits a
+                # "Failed to find object 'Class /Script/...'" warning. Use
+                # find_object() which works for both UClass and UScriptStruct.
+                struct_cls = unreal.find_object(None, struct_path)
+                if not struct_cls:
+                    result["error"] = f"Could not load struct class for {{var_type_str}}: {{struct_path}}"
+                else:
+                    struct_pin = unreal.BlueprintEditorLibrary.get_struct_type(struct_cls)
+                    if is_array:
+                        struct_pin = unreal.BlueprintEditorLibrary.get_array_type(struct_pin)
+                    ok = unreal.BlueprintEditorLibrary.add_member_variable(bp, var_name, struct_pin)
+                    suffix = " array" if is_array else ""
+                    result["success"] = bool(ok)
+                    result["details"] = f"Variable '{{var_name}}' ({{var_type_str}}{{suffix}}) added." if ok else None
+                    if not ok:
+                        result["error"] = "add_member_variable returned False"
             elif var_type_str == "object_ref":
                 obj_cls_path = params.get("object_class", "/Script/Engine.Object")
                 obj_cls = unreal.load_class(None, obj_cls_path)
                 if not obj_cls:
-                    result["error"] = "Could not load class: " + obj_cls_path
+                    _hint = " — use /Script/CoreUObject.Object for base object ref" if "Engine.Object" in obj_cls_path else ""
+                    result["error"] = "Could not load class: " + obj_cls_path + _hint
                 else:
                     pin_type = unreal.BlueprintEditorLibrary.get_object_reference_type(obj_cls)
                     if is_array:
@@ -1652,10 +1929,39 @@ try:
             else:
                 result["error"] = (
                     f"Unknown var_type '{{var_type_str}}'. "
-                    "Supported: bool|int|int64|float|double|string|name|text|vector|rotator|transform|object_ref. "
-                    "Add is_array=true to any type for an array variable. "
-                    "object_ref requires object_class param e.g. '/Script/Engine.Actor'."
+                    "Supported: bool|int|int64|float|double|real|string|name|text|vector|rotator|transform|object_ref. "
+                    "float/double/real → BP double-precision real. vector/rotator/transform → struct types. "
+                    "Add is_array=true to any type. object_ref requires object_class e.g. '/Script/Engine.Actor'."
                 )
+
+            # Post-write CDO type verification — catches future regressions where
+            # a type silently falls back to the wrong primitive (e.g. the
+            # float→int trap fixed above). One CDO read per add.
+            if result.get("success") and not is_array:
+                try:
+                    unreal.BlueprintEditorLibrary.compile_blueprint(bp)
+                    gc = bp.generated_class()
+                    cdo = unreal.get_default_object(gc) if gc else None
+                    if cdo is not None:
+                        val = cdo.get_editor_property(var_name)
+                        actual = type(val).__name__
+                        result["actual_type"] = actual
+                        expected_map = {{"bool": "bool", "int": "int", "int64": "int",
+                                        "float": "float", "double": "float", "real": "float",
+                                        "string": "str", "name": "Name", "text": "Text",
+                                        "vector": "Vector", "rotator": "Rotator",
+                                        "transform": "Transform"}}
+                        exp = expected_map.get(var_type_str)
+                        if exp and actual != exp:
+                            result["warning"] = (
+                                f"Variable '{{var_name}}' created but CDO type is '{{actual}}', "
+                                f"expected '{{exp}}' for var_type='{{var_type_str}}'. "
+                                "Type mismatch — created but wrong type."
+                            )
+                except Exception as _ve:
+                    result["verify_error"] = "post-write CDO check failed: " + str(_ve)
+            if result.get("success"):
+                unreal.EditorAssetLibrary.save_loaded_asset(bp)
 
         elif operation == "set_variable_flags":
             var_name = params.get("variable_name", "")
@@ -1671,6 +1977,7 @@ try:
                     bel.set_blueprint_variable_expose_to_cinematics(bp, var_name, bool(params["expose_to_cinematics"]))
                 result["success"] = True
                 result["details"] = f"Flags updated on '{{var_name}}'."
+                unreal.EditorAssetLibrary.save_loaded_asset(bp)
 
         elif operation == "reparent":
             parent_class_path = params.get("parent_class", "")
@@ -1682,38 +1989,78 @@ try:
                     result["error"] = "Could not load class: " + parent_class_path
                 else:
                     unreal.BlueprintEditorLibrary.reparent_blueprint(bp, parent_cls)
+                    # Must compile after reparent — a reparented-but-uncompiled BP has
+                    # GeneratedClass=null, which hard-crashes the editor if anything calls
+                    # bp.generated_class() (e.g. the add_variable CDO check).
+                    unreal.BlueprintEditorLibrary.compile_blueprint(bp)
+                    unreal.EditorAssetLibrary.save_loaded_asset(bp)
                     result["success"] = True
-                    result["details"] = f"Reparented to {{parent_class_path}}."
+                    result["details"] = f"Reparented to {{parent_class_path}}, compiled, saved."
 
         elif operation == "remove_unused":
             unreal.BlueprintEditorLibrary.remove_unused_variables(bp)
             unreal.BlueprintEditorLibrary.remove_unused_nodes(bp)
             result["success"] = True
             result["details"] = "Removed unused variables and nodes."
+            unreal.EditorAssetLibrary.save_loaded_asset(bp)
 
         elif operation == "list_components":
+            # SubobjectData itself exposes nothing via get_editor_property —
+            # `data.get_editor_property("object" | "variable_name" | "is_root")`
+            # all raise "Failed to find property" (verified live 2026-04-30).
+            # Use SubobjectDataBlueprintFunctionLibrary on the dereferenced
+            # SubobjectData (NOT the handle).
+            ss = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
+            lib = unreal.SubobjectDataBlueprintFunctionLibrary
+            handles = ss.k2_gather_subobject_data_for_blueprint(bp)
             components = []
-            gen_class = bp.generated_class
-            if gen_class:
-                for prop in gen_class.get_editor_property('child_properties') if hasattr(gen_class, 'get_editor_property') else []:
+            for h in handles:
+                d = ss.k2_find_subobject_data_from_handle(h)
+                entry = {{}}
+                try:
+                    entry["variable_name"] = str(lib.get_variable_name(d))
+                except Exception:
+                    entry["variable_name"] = ""
+                try:
+                    obj = lib.get_object(d)
+                    entry["object_class"] = obj.get_class().get_name() if obj else None
+                    entry["object_path"] = str(obj.get_path_name()) if obj else None
+                except Exception:
+                    entry["object_class"] = None
+                    entry["object_path"] = None
+                for flag, fn_name in (
+                    ("is_root", "is_root_component"),
+                    ("is_scene_component", "is_scene_component"),
+                    ("is_inherited", "is_inherited_component"),
+                    ("is_native", "is_native_component"),
+                    ("is_default_scene_root", "is_default_scene_root"),
+                ):
                     try:
-                        prop_name = prop.get_name()
-                        prop_class = prop.get_class().get_name()
-                        if 'Component' in prop_class or 'Object' in prop_class:
-                            components.append({{"variable_name": prop_name, "property_class": prop_class}})
+                        entry[flag] = bool(getattr(lib, fn_name)(d))
                     except Exception:
-                        pass
-            if not components:
-                # fallback: walk SCS nodes via find_object pattern
-                ss = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
-                handles = ss.k2_gather_subobject_data_for_blueprint(bp)
-                for h in handles:
-                    data = ss.k2_find_subobject_data_from_handle(h)
-                    t = data.to_tuple()
-                    entry = {{"tuple_repr": str(t)[:120]}}
-                    components.append(entry)
+                        entry[flag] = None
+                components.append(entry)
+            # Inherited *scene* root is the corruption-trigger case — Lyra
+            # heroes inherit a CapsuleComponent root; SDS attach_subobject to
+            # reroot it from Python destroys the components tree (verified
+            # 2026-04-28 BP_PhysicsInteractable incident).
+            inherited_scene_root = next(
+                (c for c in components
+                 if c.get("is_root") is True
+                 and c.get("is_scene_component") is True
+                 and c.get("is_inherited") is True),
+                None,
+            )
             result["success"] = True
             result["details"] = components
+            if inherited_scene_root is not None:
+                result["warning"] = (
+                    "Root scene component '" + str(inherited_scene_root.get("variable_name", "?"))
+                    + "' is INHERITED. Do NOT call SubobjectDataSubsystem.attach_subobject(...) "
+                    "to reroot it via custom_python — that corrupts the BP (verified 2026-04-28). "
+                    "Add the new component as a sibling and have the user drag-to-top "
+                    "in the editor's Components panel."
+                )
 
         elif operation == "add_component":
             comp_class_path = params.get("component_class", "")
@@ -1760,6 +2107,7 @@ try:
                 new_node.node_height = height
                 result["success"] = True
                 result["details"] = f"Comment '{{comment_text}}' placed."
+                unreal.EditorAssetLibrary.save_loaded_asset(bp)
             else:
                 result["error"] = "add_comment: EditorBlueprintUtilities not available — use custom_python"
 
@@ -1771,37 +2119,167 @@ try:
                 result["error"] = "set_component_property: component_name and property_name required"
             else:
                 bp_name = asset_path.split('/')[-1]
-                comp_path = f"{{asset_path}}.{{bp_name}}_C:{{comp_name}}_GEN_VARIABLE"
-                comp = unreal.find_object(None, comp_path)
+                # Strategy 1: direct find_object on own component templates
+                comp = unreal.find_object(None, f"{{asset_path}}.{{bp_name}}_C:{{comp_name}}_GEN_VARIABLE")
                 if comp is None:
                     comp = unreal.find_object(None, f"{{asset_path}}.{{bp_name}}_C:{{comp_name}}")
+                # Strategy 2: SubobjectDataSubsystem — also reaches inherited components
+                _is_inherited = False
                 if comp is None:
-                    result["error"] = f"Component '{{comp_name}}' not found (tried {{comp_path}})"
+                    try:
+                        _ss  = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
+                        _lib = unreal.SubobjectDataBlueprintFunctionLibrary
+                        for _h in _ss.k2_gather_subobject_data_for_blueprint(bp):
+                            _d = _ss.k2_find_subobject_data_from_handle(_h)
+                            try:
+                                if str(_lib.get_variable_name(_d)) == comp_name:
+                                    _obj = _lib.get_object(_d)
+                                    if _obj:
+                                        comp = _obj
+                                        _is_inherited = bool(_lib.is_inherited_component(_d))
+                                    break
+                            except Exception:
+                                continue
+                    except Exception:
+                        pass
+                if comp is None:
+                    result["error"] = (
+                        f"Component '{{comp_name}}' not found via find_object or SubobjectData. "
+                        f"If inherited, set in the parent BP or edit manually in the Components panel."
+                    )
                 else:
-                    if isinstance(value, dict) and set(value.keys()) <= {{'X','Y','Z'}}:
+                    # Enum coercion for ByteProperty properties that reject int/str natively
+                    _MOBILITY_MAP = {{
+                        'static': unreal.ComponentMobility.STATIC,
+                        'stationary': unreal.ComponentMobility.STATIONARY,
+                        'movable': unreal.ComponentMobility.MOVABLE,
+                    }}
+                    _prop_lower = prop_name.lower().replace('_','').replace(' ','')
+                    if _prop_lower == 'mobility' and isinstance(value, (str, int)):
+                        _coerced = _MOBILITY_MAP.get(str(value).lower().replace('_','').replace(' ',''))
+                        if _coerced is not None:
+                            value = _coerced
+                        else:
+                            result["error"] = (
+                                f"Unknown Mobility value '{{value}}'. Valid: static, stationary, movable"
+                            )
+                    elif isinstance(value, dict) and set(value.keys()) <= {{'X','Y','Z'}}:
                         value = unreal.Vector(value.get('X',0.0), value.get('Y',0.0), value.get('Z',0.0))
                     elif isinstance(value, str) and value.startswith('/'):
                         loaded = unreal.load_asset(value)
                         if loaded is None:
                             result["error"] = f"Could not load asset: {{value}}"
-                            loaded = None  # skip set_editor_property
                         value = loaded
                     if result.get("error") is None:
-                        comp.set_editor_property(prop_name, value)
-                        unreal.EditorAssetLibrary.save_loaded_asset(bp)
+                        try:
+                            comp.set_editor_property(prop_name, value)
+                            # Always save the current BP; for inherited components also save the parent asset
+                            unreal.EditorAssetLibrary.save_loaded_asset(bp)
+                            if _is_inherited:
+                                try:
+                                    _parent_pkg = comp.get_path_name().split('.')[0]
+                                    _parent_bp = unreal.load_asset(_parent_pkg)
+                                    if _parent_bp:
+                                        unreal.EditorAssetLibrary.save_loaded_asset(_parent_bp)
+                                except Exception:
+                                    pass
+                            result["success"] = True
+                            result["details"] = f"Set {{comp_name}}.{{prop_name}}"
+                            if _is_inherited:
+                                result["warning"] = (
+                                    f"'{{comp_name}}' is inherited — this modifies the parent BP's template "
+                                    f"and affects ALL child BPs using this component. To override in this "
+                                    f"child only, select the component in the child BP's Components panel "
+                                    f"and change it in the Details panel, then save."
+                                )
+                        except Exception as _se:
+                            result["error"] = f"set_editor_property failed: {{_se}}"
+
+        elif operation == "get_collision_profile":
+            profile_name = params.get("profile_name", "")
+            if not profile_name:
+                result["error"] = "get_collision_profile: profile_name required"
+            else:
+                try:
+                    _cp_cls = unreal.load_class(None, '/Script/Engine.CollisionProfile')
+                    _cp     = unreal.get_default_object(_cp_cls)
+                    _profiles = _cp.get_editor_property('Profiles')
+                    _found = None
+                    for _p in _profiles:
+                        try:
+                            if str(_p.get_editor_property('Name')).lower() == profile_name.lower():
+                                _found = _p
+                                break
+                        except Exception:
+                            continue
+                    if _found is None:
+                        result["error"] = f"Collision profile '{{profile_name}}' not found in CollisionProfile CDO"
+                    else:
+                        _ce = None
+                        _responses = []
+                        try:
+                            _ce = str(_found.get_editor_property('CollisionEnabled'))
+                        except Exception:
+                            pass
+                        try:
+                            for _r in _found.get_editor_property('CustomResponses'):
+                                try:
+                                    _responses.append({{
+                                        'channel': str(_r.get_editor_property('Channel')),
+                                        'response': str(_r.get_editor_property('Response')),
+                                    }})
+                                except Exception:
+                                    pass
+                        except Exception:
+                            pass
                         result["success"] = True
-                        result["details"] = f"Set {{comp_name}}.{{prop_name}}"
+                        result["details"] = {{
+                            'name': profile_name,
+                            'collision_enabled': _ce,
+                            'custom_responses': _responses,
+                            'note': 'custom_responses lists overrides only; unlisted channels use the profile default',
+                        }}
+                except Exception as _e:
+                    result["error"] = f"get_collision_profile failed: {{_e}}"
 
         elif operation == "custom_python":
             custom = params.get("script", "")
             if not custom:
                 result["error"] = "custom_python: params.script is empty"
             else:
-                exec(compile(custom, "<custom_python>", "exec"), {{"unreal": unreal, "bp": bp, "result": result}})
-                if result.get("error") is None and not result.get("success"):
-                    result["success"] = True
-                if result.get("success") and not result.get("details"):
-                    result["details"] = "custom_python executed."
+                # Capture stdout/stderr — Unreal's Python doesn't echo to the RC
+                # API result, so previously print() output was lost. Wraps exec
+                # in try/except so a raise becomes a real diagnostic instead of
+                # a generic script failure (verified gap from 2026-04-27 retro).
+                import io as _io, sys as _sys, traceback as _tb
+                _stdout_buf = _io.StringIO()
+                _stderr_buf = _io.StringIO()
+                _orig_out, _orig_err = _sys.stdout, _sys.stderr
+                _sys.stdout, _sys.stderr = _stdout_buf, _stderr_buf
+                _exc_text = None
+                try:
+                    exec(compile(custom, "<custom_python>", "exec"), {{"unreal": unreal, "bp": bp, "result": result}})
+                except Exception as _ce:
+                    _exc_text = "".join(_tb.format_exception(type(_ce), _ce, _ce.__traceback__))
+                finally:
+                    _sys.stdout, _sys.stderr = _orig_out, _orig_err
+                _stdout_text = _stdout_buf.getvalue()
+                _stderr_text = _stderr_buf.getvalue()
+                if _exc_text is None:
+                    if result.get("error") is None and not result.get("success"):
+                        result["success"] = True
+                    if result.get("success") and not result.get("details"):
+                        result["details"] = "custom_python executed."
+                else:
+                    result["success"] = False
+                    result["error"] = "custom_python raised an exception"
+                    result["traceback"] = _exc_text
+                # Always return captured streams (cap at 4 KB each) — print()
+                # is the user's primary diagnostic path.
+                if _stdout_text:
+                    result["stdout"] = _stdout_text[-4096:]
+                if _stderr_text:
+                    result["stderr"] = _stderr_text[-4096:]
 
         elif operation == "add_node":
             node_class_path = params.get("node_class", "")
@@ -1930,8 +2408,28 @@ try:
             graph = _find_graph(bp, graph_name)
             lib = unreal.NodeAuthoringLibrary
             names_str = lib.list_node_names(graph)
+            node_names = names_str.split() if names_str else []
+            annotations = {{}}
+            try:
+                import json as _json
+                gn_str = lib.get_graph_nodes(bp, graph_name)
+                gn_data = _json.loads(gn_str)
+                for _n in gn_data.get("nodes", []):
+                    _nname = _n.get("name", "")
+                    _title = _n.get("title", "")
+                    if _nname and _title and _nname.startswith("K2Node_Event"):
+                        annotations[_nname] = _title
+            except Exception as _e:
+                annotations["_error"] = str(_e)
             result["success"] = True
-            result["details"] = {{"node_names": names_str.split() if names_str else []}}
+            result["details"] = {{"node_names": node_names, "annotations": annotations}}
+
+        elif operation == "get_graph_nodes":
+            import json as _json
+            lib = unreal.NodeAuthoringLibrary
+            gn_str = lib.get_graph_nodes(bp, graph_name)
+            result["success"] = True
+            result["details"] = _json.loads(gn_str)
 
         elif operation == "set_custom_event_name":
             node_name  = params.get("node_name", "")
@@ -1951,6 +2449,102 @@ try:
                         result["error"] = "set_custom_event_name returned False (node must be CustomEvent)"
                     else:
                         result["details"] = f"Custom event renamed to '{{event_name}}'"
+
+        elif operation == "add_call":
+            member_name   = params.get("member_name", "")
+            member_parent = params.get("member_parent", "")
+            self_ctx      = bool(params.get("self_context", True))
+            if not member_name:
+                result["error"] = "add_call: member_name required"
+            else:
+                graph    = _find_graph(bp, graph_name)
+                lib      = unreal.NodeAuthoringLibrary
+                call_cls = unreal.load_class(None, '/Script/BlueprintGraph.K2Node_CallFunction')
+                if not call_cls:
+                    result["error"] = "Could not load K2Node_CallFunction class"
+                else:
+                    nn = lib.add_node_to_graph(graph, call_cls, node_x, node_y)
+                    if not nn:
+                        result["error"] = "add_node_to_graph returned empty name"
+                    else:
+                        ok = lib.set_call_function_reference(
+                            lib.find_node_by_name(graph, nn), member_name, self_ctx, member_parent
+                        )
+                        result["success"] = bool(ok)
+                        if ok:
+                            result["details"] = {{"node_name": nn}}
+                        else:
+                            result["error"] = f"set_call_function_reference failed for '{{member_name}}'"
+
+        elif operation == "add_var_get":
+            var_name = params.get("variable_name", "")
+            if not var_name:
+                result["error"] = "add_var_get: variable_name required"
+            else:
+                graph   = _find_graph(bp, graph_name)
+                lib     = unreal.NodeAuthoringLibrary
+                get_cls = unreal.load_class(None, '/Script/BlueprintGraph.K2Node_VariableGet')
+                if not get_cls:
+                    result["error"] = "Could not load K2Node_VariableGet class"
+                else:
+                    nn = lib.add_node_to_graph(graph, get_cls, node_x, node_y)
+                    if not nn:
+                        result["error"] = "add_node_to_graph returned empty name"
+                    else:
+                        ok = lib.set_variable_reference(
+                            lib.find_node_by_name(graph, nn), var_name, "", True
+                        )
+                        result["success"] = bool(ok)
+                        if ok:
+                            result["details"] = {{"node_name": nn}}
+                        else:
+                            result["error"] = f"set_variable_reference failed for '{{var_name}}'"
+
+        elif operation == "add_var_set":
+            var_name = params.get("variable_name", "")
+            if not var_name:
+                result["error"] = "add_var_set: variable_name required"
+            else:
+                graph   = _find_graph(bp, graph_name)
+                lib     = unreal.NodeAuthoringLibrary
+                set_cls = unreal.load_class(None, '/Script/BlueprintGraph.K2Node_VariableSet')
+                if not set_cls:
+                    result["error"] = "Could not load K2Node_VariableSet class"
+                else:
+                    nn = lib.add_node_to_graph(graph, set_cls, node_x, node_y)
+                    if not nn:
+                        result["error"] = "add_node_to_graph returned empty name"
+                    else:
+                        ok = lib.set_variable_reference(
+                            lib.find_node_by_name(graph, nn), var_name, "", True
+                        )
+                        result["success"] = bool(ok)
+                        if ok:
+                            result["details"] = {{"node_name": nn}}
+                        else:
+                            result["error"] = f"set_variable_reference failed for '{{var_name}}'"
+
+        elif operation == "add_custom_event":
+            event_name = params.get("event_name", "")
+            if not event_name:
+                result["error"] = "add_custom_event: event_name required"
+            else:
+                graph   = _find_graph(bp, graph_name)
+                lib     = unreal.NodeAuthoringLibrary
+                evt_cls = unreal.load_class(None, '/Script/BlueprintGraph.K2Node_CustomEvent')
+                if not evt_cls:
+                    result["error"] = "Could not load K2Node_CustomEvent class"
+                else:
+                    nn = lib.add_node_to_graph(graph, evt_cls, node_x, node_y)
+                    if not nn:
+                        result["error"] = "add_node_to_graph returned empty name"
+                    else:
+                        ok = lib.set_custom_event_name(lib.find_node_by_name(graph, nn), event_name)
+                        result["success"] = bool(ok)
+                        if ok:
+                            result["details"] = {{"node_name": nn}}
+                        else:
+                            result["error"] = f"set_custom_event_name failed for '{{event_name}}'"
 
         elif operation == "set_pin_default":
             node_name  = params.get("node_name", "")
@@ -1991,23 +2585,49 @@ try:
                     result["details"] = {{"node": node_name, "pins": pins, "raw": pins_str}}
 
         elif operation == "compile_and_check":
+            import glob as _glob, os as _os
+            # Capture log position before compile so we only scan new lines.
+            _log_dir = unreal.Paths.project_log_dir()
+            _logs = sorted(_glob.glob(_log_dir + '*.log'), key=_os.path.getmtime, reverse=True)
+            _pre_pos = _os.path.getsize(_logs[0]) if _logs else 0
+            _log_file = _logs[0] if _logs else None
+
             compile_errors = []
             try:
                 unreal.BlueprintEditorLibrary.compile_blueprint(bp)
-                # check for compile errors via MessageLog is unreliable from Python;
-                # absence of exception + checking BP GeneratedClass is the best signal
-                has_class = bp.generated_class is not None
+                has_class = bp.generated_class() is not None
                 status_str = "compiled" if has_class else "error"
             except Exception as ce:
                 status_str = "error"
                 compile_errors.append(str(ce))
-            ok = status_str != "error"
+
+            # Scan new log lines for compile errors on this asset.
+            # UE marks generated_class non-null even with compile errors, so the
+            # exception check above is insufficient. The 'AssetLog'/'Compiler'
+            # filter was wrong — those are Message Log UI categories, not output
+            # log prefixes. Output log uses 'LogBlueprint: Error: ...' format.
+            _bp_name = asset_path.split('/')[-1]
+            if _log_file and _os.path.exists(_log_file):
+                try:
+                    with open(_log_file, 'r', encoding='utf-8', errors='replace') as _lf:
+                        _lf.seek(_pre_pos)
+                        _new_lines = _lf.read().splitlines()
+                    for _line in _new_lines:
+                        if 'Error:' in _line and _bp_name in _line:
+                            compile_errors.append(_line.strip())
+                except Exception as _le:
+                    compile_errors.append("[log scan failed: " + str(_le) + "]")
+            elif not _log_file:
+                compile_errors.append("[no log file found — compile errors may be undetected]")
+
+            ok = status_str != "error" and not compile_errors
             if ok:
                 unreal.EditorAssetLibrary.save_loaded_asset(bp)
             result["success"] = ok
             details = {{"compile_status": status_str}}
             if compile_errors:
                 details["errors"] = compile_errors
+                details["hint"] = f"{{len(compile_errors)}} blueprint compiler error(s) found."
             else:
                 details["hint"] = "Clean compile. Asset saved."
             result["details"] = details
@@ -2042,6 +2662,7 @@ try:
                 ok = lib.implement_interface(bp, iface_path)
                 if ok:
                     unreal.BlueprintEditorLibrary.compile_blueprint(bp)
+                    unreal.EditorAssetLibrary.save_loaded_asset(bp)
                     result["success"] = True
                     result["details"] = f"Interface implemented: {{iface_path}}"
                 else:
@@ -2060,11 +2681,25 @@ try:
                     result["error"] = f"Function graph '{{func_name}}' not found — add_function first"
                 else:
                     lib = unreal.NodeAuthoringLibrary
+                    # Output pins require a K2Node_FunctionResult node. Auto-create
+                    # one if it doesn't exist yet (add_function doesn't place it).
+                    if not is_input:
+                        result_cls = unreal.load_class(None, '/Script/BlueprintGraph.K2Node_FunctionResult')
+                        has_result = any(
+                            type(n).__name__ == 'K2Node_FunctionResult'
+                            for n in graph.nodes
+                        ) if hasattr(graph, 'nodes') else False
+                        if result_cls and not has_result:
+                            lib.add_node_to_graph(graph, result_cls, 500, 0)
                     ok = lib.add_function_pin(graph, pin_name, pin_type, is_input)
                     if ok:
                         result["success"] = True
                         direction = "input" if is_input else "output"
                         result["details"] = f"Pin '{{pin_name}}' ({{pin_type}}, {{direction}}) added to '{{func_name}}'"
+                        result["warning"] = (
+                            f"Existing K2Node_CallFunction nodes referencing '{{func_name}}' will NOT "
+                            "pick up this new pin after compile. Delete and re-add each call site to refresh pin lists."
+                        )
                     else:
                         node_type = "FunctionEntry" if is_input else "FunctionResult"
                         result["error"] = f"add_function_pin failed — {{node_type}} node not found in '{{func_name}}'"
@@ -2120,10 +2755,11 @@ try:
                    "add_comment, compile, compile_and_check, custom_python, "
                    "add_interface, add_function_pin, add_imc_mapping, configure_eia_node, "
                    "add_event_override, list_pins, set_pin_default, "
-                   "set_component_property, "
+                   "set_component_property, get_collision_profile, "
                    "add_node, connect_pins, disconnect_pins, delete_node, "
                    "set_function_ref, set_variable_ref, "
-                   "list_nodes, set_custom_event_name")
+                   "list_nodes, get_graph_nodes, set_custom_event_name, "
+                   "add_call, add_var_get, add_var_set, add_custom_event")
             result["error"] = f"Unknown operation '{{operation}}'. Supported: {{ops}}"
 
 except Exception as e:
@@ -2137,7 +2773,10 @@ finally:
 
 with open(OUTPUT, "w") as fh:
     json.dump(result, fh, indent=2, default=str)
-unreal.log("MCP_BP_WRITE: " + ("ok" if result["success"] else "error: " + str(result.get("error"))))
+if result["success"]:
+    unreal.log("MCP_BP_WRITE: ok | " + str(result.get("details", ""))[:120])
+else:
+    unreal.log_error("MCP_BP_WRITE Error: " + str(result.get("error", "unknown")))
 """
 
 
@@ -2363,6 +3002,27 @@ def tool_material_read(asset_path: str) -> str:
     return _format_material_flow(parsed)
 
 
+_SCRIPT_FILE = os.path.abspath(__file__)
+_SCRIPT_MTIME = 0.0
+
+def _maybe_reload_write_script():
+    """Re-read _BP_WRITE_SCRIPT from disk if the file has changed since last load."""
+    global _BP_WRITE_SCRIPT, _SCRIPT_MTIME
+    try:
+        mtime = os.path.getmtime(_SCRIPT_FILE)
+        if mtime <= _SCRIPT_MTIME:
+            return
+        src = open(_SCRIPT_FILE, encoding='utf-8').read()
+        sm = '_BP_WRITE_SCRIPT = """\\\n'
+        em = '\n"""'
+        a = src.index(sm) + len(sm)
+        b = src.index(em, a)
+        _BP_WRITE_SCRIPT = src[a:b]
+        _SCRIPT_MTIME = mtime
+    except Exception:
+        pass  # keep existing script on failure
+
+
 def _bp_write_node_raw(
     asset_path: str,
     operation_type: str,
@@ -2372,14 +3032,17 @@ def _bp_write_node_raw(
     params: dict | None = None
 ) -> dict | None:
     """Run a bp_write_node operation and return the raw result dict (or None on script failure)."""
+    _maybe_reload_write_script()
     if params is None:
         params = {}
     if isinstance(params, str):
-        params = json.loads(params)
+        params, _ = json.JSONDecoder().raw_decode(params.strip())
+    os.makedirs(os.path.dirname(BP_TEMP_PARAMS), exist_ok=True)
+    with open(BP_TEMP_PARAMS, "w", encoding="utf-8") as f:
+        json.dump(params, f)
     script = _BP_WRITE_SCRIPT.format(
-        output=BP_TEMP_OUTPUT_FWD, asset_path=json.dumps(asset_path), graph_name=json.dumps(graph_name),
-        operation_type=json.dumps(operation_type), node_x=node_x, node_y=node_y,
-        params_json=json.dumps(params)
+        output=BP_TEMP_OUTPUT_FWD, params_file=BP_TEMP_PARAMS_FWD, asset_path=json.dumps(asset_path), graph_name=json.dumps(graph_name),
+        operation_type=json.dumps(operation_type), node_x=node_x, node_y=node_y
     )
     return _run_py_tool(script)
 
@@ -2397,9 +3060,37 @@ def tool_bp_write_node(
     data = _bp_write_node_raw(asset_path, operation_type, graph_name, node_x, node_y, params)
     if data is None:
         return "Script failed — is Python Script Plugin enabled?"
+    return _format_bp_write_result(data)
+
+
+def _format_bp_write_result(data: dict) -> str:
+    """Render bp_write_node result, surfacing stdout / stderr / traceback /
+    type-mismatch warnings / verify errors that earlier got dropped silently."""
+    lines = []
     if data.get("success"):
-        return f"Success: {data.get('details', 'done')}"
-    return f"Failed: {data.get('error', 'unknown')}\n{json.dumps(data, indent=2)}"
+        lines.append(f"Success: {data.get('details', 'done')}")
+    else:
+        lines.append(f"Failed: {data.get('error', 'unknown')}")
+    if data.get("warning"):
+        lines.append(f"Warning: {data['warning']}")
+    if data.get("compile_status"):
+        lines.append(f"Compile status: {data['compile_status']}")
+    if data.get("actual_type"):
+        lines.append(f"Verified CDO type: {data['actual_type']}")
+    if data.get("verify_error"):
+        lines.append(f"Verify: {data['verify_error']}")
+    if data.get("stdout"):
+        lines.append("--- stdout ---")
+        lines.append(data["stdout"].rstrip())
+    if data.get("stderr"):
+        lines.append("--- stderr ---")
+        lines.append(data["stderr"].rstrip())
+    if data.get("traceback"):
+        lines.append("--- traceback ---")
+        lines.append(data["traceback"].rstrip())
+    if not data.get("success") and not data.get("traceback"):
+        lines.append(json.dumps(data, indent=2))
+    return "\n".join(lines)
 
 
 def _resolve_aliases(params: dict, alias_map: dict) -> dict:
@@ -2485,7 +3176,13 @@ def tool_bp_write_batch(asset_path: str, ops: list, graph_name: str = "EventGrap
         alias_str = f" [{r['alias']}={r.get('node_name','?')}]" if r.get("alias") else ""
         status    = "OK" if r["ok"] else f"FAIL: {r.get('error','?')}"
         stopped   = " ← stopped" if r.get("batch_stopped") else ""
-        lines.append(f"  [{r['i']}] {r['op']}{alias_str}: {status}{stopped}")
+        detail_inline = ""
+        if r["ok"] and r.get("op") == "list_nodes" and isinstance(r.get("details"), dict):
+            d = r["details"]
+            detail_inline = f" → {d.get('node_names', [])}"
+            if d.get("annotations"):
+                detail_inline += f" | events: {d['annotations']}"
+        lines.append(f"  [{r['i']}] {r['op']}{alias_str}: {status}{detail_inline}{stopped}")
 
     return "\n".join(lines)
 
@@ -2503,22 +3200,25 @@ result = {{"keyword": keyword, "asset_class": asset_class, "assets": [], "errors
 
 try:
     ar = unreal.AssetRegistryHelpers.get_asset_registry()
-    all_assets = ar.get_assets(unreal.ARFilter()) or []
+    _search_paths = ['/Game', '/HariCore', '/ShooterCore', '/LyraStarterGame']
+    all_assets = ar.get_assets(unreal.ARFilter(package_paths=_search_paths, recursive_paths=True)) or []
+
+    def _cls_name(a):
+        try:
+            return str(a.asset_class_path.asset_name)
+        except Exception:
+            return str(a.asset_class or '')
+
     if asset_class:
         cls_lower = asset_class.lower()
-        all_assets = [a for a in all_assets
-                      if cls_lower in str(getattr(a, 'asset_class', '')
-                         or getattr(a, 'asset_class_path', '')).lower()]
+        all_assets = [a for a in all_assets if cls_lower in _cls_name(a).lower()]
     kl = keyword.lower()
 
     for ad in all_assets:
         name = str(ad.asset_name)
         if not keyword or kl in name.lower():
-            try:
-                cls_name = str(ad.asset_class_path.asset_name)
-            except AttributeError:
-                cls_name = str(ad.asset_class)
-            result["assets"].append({{"name": name, "path": str(ad.object_path), "class": cls_name}})
+            obj_path = str(ad.package_name) + '.' + name
+            result["assets"].append({{"name": name, "path": obj_path, "class": _cls_name(ad)}})
 
     result["assets"].sort(key=lambda x: (0 if x["name"].lower() == kl else 1, x["name"].lower()))
     result["assets"] = result["assets"][:60]
@@ -2626,20 +3326,27 @@ result = {{"contexts": [], "errors": []}}
 
 try:
     ar = unreal.AssetRegistryHelpers.get_asset_registry()
-    all_assets = ar.get_assets(unreal.ARFilter()) or []
-    imc_assets = [a for a in all_assets
-                  if "InputMappingContext" in str(getattr(a, 'asset_class', '')
-                     or getattr(a, 'asset_class_path', ''))]
+    _search_paths = ['/Game', '/HariCore', '/ShooterCore', '/LyraStarterGame']
+    all_assets = ar.get_assets(unreal.ARFilter(package_paths=_search_paths, recursive_paths=True)) or []
+
+    def _cls_name(a):
+        try:
+            return str(a.asset_class_path.asset_name)
+        except Exception:
+            return str(a.asset_class or '')
+
+    imc_assets = [a for a in all_assets if "InputMappingContext" in _cls_name(a)]
 
     for ad in imc_assets:
         ctx_name = str(ad.asset_name)
         if keyword and keyword.lower() not in ctx_name.lower():
             continue
 
-        ctx = {{"name": ctx_name, "path": str(ad.object_path), "mappings": [], "error": None}}
+        pkg_path = str(ad.package_name)
+        ctx = {{"name": ctx_name, "path": pkg_path, "mappings": [], "error": None}}
 
         try:
-            imc = unreal.load_asset(str(ad.object_path))
+            imc = unreal.load_asset(pkg_path)
             if imc:
                 try:
                     mappings = imc.get_editor_property("mappings")
@@ -2820,9 +3527,22 @@ try:
             if not found:
                 result["error"] = f"Actor not found: {{actor_label}}"
             else:
-                subsystem.duplicate_actor(found, None)
-                result["success"] = True
-                result["details"] = f"Duplicated {{actor_label}} with offset {{offset_list}}"
+                src_loc = found.get_actor_location()
+                dup = subsystem.duplicate_actor(found, None)
+                if dup is None:
+                    result["error"] = "duplicate_actor returned None"
+                else:
+                    new_loc = unreal.Vector(
+                        src_loc.x + offset_list[0],
+                        src_loc.y + offset_list[1],
+                        src_loc.z + offset_list[2],
+                    )
+                    dup.set_actor_location(new_loc, False, False)
+                    result["success"] = True
+                    result["details"] = (
+                        f"Duplicated {{actor_label}} -> {{dup.get_name()}} "
+                        f"at ({{round(new_loc.x,1)}}, {{round(new_loc.y,1)}}, {{round(new_loc.z,1)}})"
+                    )
 
     else:
         result["error"] = f"Unknown operation: {{operation}}"
@@ -2940,12 +3660,34 @@ TOOLS = {
             "Binary snapshot of a Blueprint .uasset: functions/graphs, variables with display labels "
             "and defaults, interfaces (BPI_*), node types used, key function calls, string literals, "
             "pin default values, and asset references. Works offline — no Unreal running required. "
-            "Use before any BP advice."
+            "Use before any BP advice. On BehaviorTree / BlackboardData assets this tool early-exits "
+            "and points at bt_inspect / bb_inspect — the raw string dump on those classes is misleading."
         ),
         "inputSchema": {"type": "object", "properties": {
             "asset_path": {"type": "string", "description": "e.g. '/HariCore/Blueprint/Interaction/BP_InteractableBase'"}
         }, "required": ["asset_path"]},
         "fn": lambda args: tool_bp_inspect(args["asset_path"])
+    },
+    "bt_inspect": {
+        "description": (
+            "Offline binary inventory of a BehaviorTree .uasset — node classes, decorator/service properties "
+            "with best-effort values, blackboard keys referenced, and asset refs. Tree wiring is NOT "
+            "reconstructed (request a screenshot for that). Works offline."
+        ),
+        "inputSchema": {"type": "object", "properties": {
+            "asset_path": {"type": "string", "description": "e.g. '/HariCore/AI/BT_Drone'"}
+        }, "required": ["asset_path"]},
+        "fn": lambda args: tool_bt_inspect(args["asset_path"])
+    },
+    "bb_inspect": {
+        "description": (
+            "Offline binary inventory of a BlackboardData .uasset — candidate key names and KeyType "
+            "classes (separately; key→type binding requires a screenshot). Works offline."
+        ),
+        "inputSchema": {"type": "object", "properties": {
+            "asset_path": {"type": "string", "description": "e.g. '/HariCore/AI/BB_Drone'"}
+        }, "required": ["asset_path"]},
+        "fn": lambda args: tool_bb_inspect(args["asset_path"])
     },
     "bp_get_flow": {
         "description": (
@@ -2995,7 +3737,7 @@ TOOLS = {
             "'create_imc' — create an Enhanced Input InputMappingContext asset. "
             "INTERFACE/INPUT SYSTEM: "
             "'add_interface' (params: interface_path — full _C class path e.g. '/Game/BPI_Interactable.BPI_Interactable_C') — implement interface on BP; compiles after. "
-            "'add_function_pin' (params: function_name, pin_name, pin_type [bool|int|float|double|string|name|text|vector|rotator|transform], is_input [true=input/false=output]) — add a typed parameter to a user function. "
+            "'add_function_pin' (params: function_name, pin_name, pin_type [bool|int|float|double|string|name|text|vector|rotator|transform], is_input [true=input/false=output]) — add a typed parameter to a user function. WARNING: after adding a pin, all existing K2Node_CallFunction nodes for this function must be deleted and re-added — compile alone does not refresh call node pin lists. "
             "'add_imc_mapping' (params: imc_path, ia_path, key e.g. 'E') — bind an InputAction to a key in an IMC. "
             "'configure_eia_node' (params: node_name, ia_path) — set the InputAction reference on a K2Node_EnhancedInputAction node; requires NodeAuthoring plugin rebuild. "
             "NODE AUTHORING (requires NodeAuthoring plugin): "
@@ -3015,12 +3757,13 @@ TOOLS = {
                 "add_function", "remove_function", "rename_function",
                 "add_variable", "set_variable_flags", "reparent", "remove_unused",
                 "list_components", "add_component", "add_comment", "compile", "compile_and_check",
-                "set_component_property", "custom_python",
+                "set_component_property", "get_collision_profile", "custom_python",
                 "add_interface", "add_function_pin", "add_imc_mapping", "configure_eia_node",
                 "add_event_override", "list_pins", "set_pin_default",
                 "add_node", "connect_pins", "disconnect_pins", "delete_node",
                 "set_function_ref", "set_variable_ref",
-                "list_nodes", "set_custom_event_name"
+                "list_nodes", "get_graph_nodes", "set_custom_event_name",
+                "add_call", "add_var_get", "add_var_set", "add_custom_event"
             ]},
             "graph_name": {"type": "string", "description": "Target graph (default: EventGraph)"},
             "node_x": {"type": "integer"},
