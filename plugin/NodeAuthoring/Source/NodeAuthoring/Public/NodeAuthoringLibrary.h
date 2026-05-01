@@ -231,4 +231,46 @@ public:
 	 *  Returns "[]" if Blueprint has no SCS (non-Actor Blueprints). */
 	UFUNCTION(BlueprintCallable, Category="NodeAuthoring|Inspection")
 	static FString GetComponentTree(UBlueprint* Blueprint);
+
+	// ── Component template authoring (added 2026-04-29) ──────────────────────
+
+	/** Promote an SCS component to root, replacing the existing root.
+	 *  Handles inherited DefaultSceneRoot correctly without going through
+	 *  SubobjectDataSubsystem (which corrupts BPs in UE 5.7 — see
+	 *  AddComponentToBlueprint comment).
+	 *  Returns true on success. False if Blueprint/SCS missing or VarName not found. */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool PromoteComponentToRoot(UBlueprint* Blueprint, FName VariableName);
+
+	/** Configure a StaticMeshComponent template's common physics/mesh/collision properties
+	 *  in one call. Operates on the SCS template (not a CDO instance), so changes
+	 *  propagate to all instances and persist across compiles.
+	 *  Returns true on success. False if Blueprint/SCS missing, VarName not found,
+	 *  or the named component isn't a StaticMeshComponent.
+	 *  Pass MassKg <= 0 to skip mass override. */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static bool SetStaticMeshComponentDefaults(
+		UBlueprint* Blueprint,
+		FName VariableName,
+		UStaticMesh* Mesh,
+		bool bSimulatePhysics,
+		bool bNotifyRigidBodyCollision,
+		float MassKg,
+		FName CollisionProfile,
+		bool bGenerateOverlapEvents);
+
+	/** Spawn and configure a K2Node_ComponentBoundEvent for ComponentVarName.DelegateName.
+	 *  E.g. BindComponentEvent(EventGraph, "Mesh", "OnComponentHit", 0, 0)
+	 *  spawns the bound-event node, sets DelegatePropertyName / ComponentPropertyName /
+	 *  EventReference / DelegateOwnerClass, and reconstructs.
+	 *  Returns the node's UObject name on success ("K2Node_ComponentBoundEvent_3"),
+	 *  empty string on failure (component not found, delegate not found, etc.).
+	 *  Call CompileBlueprint after wiring the resulting node. */
+	UFUNCTION(BlueprintCallable, Category="NodeAuthoring")
+	static FString BindComponentEvent(
+		UEdGraph* Graph,
+		FName ComponentVarName,
+		FName DelegateName,
+		int32 X,
+		int32 Y);
 };

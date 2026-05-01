@@ -11,6 +11,7 @@
 #include "K2Node_VariableSet.h"
 #include "K2Node_CustomEvent.h"
 #include "K2Node_Event.h"
+#include "K2Node_ComponentBoundEvent.h"
 #include "K2Node_InputKey.h"
 #include "K2Node_EnhancedInputAction.h"
 #include "InputAction.h"
@@ -24,6 +25,9 @@
 #include "Engine/SimpleConstructionScript.h"
 #include "Components/ActorComponent.h"
 #include "Components/SceneComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
+#include "PhysicsEngine/BodyInstance.h"
 #include "GameFramework/Actor.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "ScopedTransaction.h"
@@ -132,7 +136,22 @@ bool UNodeAuthoringLibrary::SetCallFunctionReference(
 	FMemberReference Ref;
 	if (bSelfContext)
 	{
-		Ref.SetSelfMember(*MemberName);
+		// SetSelfMember(bSelfContext=true) produces "no scope supplied" warnings when
+		// ResolveMember is called without a SelfScope (asset validation, save pipeline).
+		// Using SetExternalMember with the BP's own GeneratedClass is semantically
+		// identical for same-BP calls and never warns (bSelfContext stays false).
+		UBlueprint* OwnerBP = FBlueprintEditorUtils::FindBlueprintForGraph(Node->GetGraph());
+		UClass* BPClass = OwnerBP ? OwnerBP->GeneratedClass : nullptr;
+		if (BPClass)
+		{
+			UFunction* Fn = BPClass->FindFunctionByName(*MemberName);
+			if (Fn)
+				Ref.SetFromField<UFunction>(Fn, /*bIsConsideredSelfContext=*/false);
+			else
+				Ref.SetExternalMember(*MemberName, BPClass);
+		}
+		else
+			Ref.SetSelfMember(*MemberName);
 	}
 	else if (!MemberParent.IsEmpty())
 	{
@@ -168,7 +187,34 @@ bool UNodeAuthoringLibrary::SetVariableReference(
 
 	FMemberReference Ref;
 	if (bSelfContext)
-		Ref.SetSelfMember(*VariableName);
+	{
+		// SetSelfMember(bSelfContext=true) warns "no scope supplied" whenever
+		// ResolveMember is called without a SelfScope — this happens during the
+		// asset-validation save pipeline regardless of whether a GUID is present.
+		// SetExternalMember with the BP's own GeneratedClass is semantically identical
+		// for same-BP variables and never fires the warning (bSelfContext stays false).
+		// K2Node_VariableGet/Set: ShouldDrawSelfPin() returns !IsSelfContext().
+		// SetExternalMember sets bSelfContext=false → target pin appears and is
+		// required → "invalid target" compile error when unconnected.
+		// SetSelfMember keeps bSelfContext=true → no target pin, resolves through
+		// self. bSelfContext warnings during asset-validation saves are the accepted
+		// trade-off — they are normal UE behavior for any self-context variable node.
+		UBlueprint* OwnerBP = FBlueprintEditorUtils::FindBlueprintForGraph(Node->GetGraph());
+		FGuid VarGuid;
+		if (!VarGuidHex.IsEmpty())
+		{
+			FGuid::Parse(VarGuidHex, VarGuid);
+		}
+		else if (OwnerBP)
+		{
+			for (const FBPVariableDescription& Var : OwnerBP->NewVariables)
+			{
+				if (Var.VarName == *VariableName) { VarGuid = Var.VarGuid; break; }
+			}
+		}
+		VarGuid.IsValid() ? Ref.SetSelfMember(*VariableName, VarGuid)
+		                  : Ref.SetSelfMember(*VariableName);
+	}
 	else
 		Ref.SetExternalMember(*VariableName, UObject::StaticClass());
 
@@ -745,4 +791,210 @@ FString UNodeAuthoringLibrary::GetComponentTree(UBlueprint* Blueprint)
 	TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Output);
 	FJsonSerializer::Serialize(ComponentsArr, Writer);
 	return Output;
+}
+
+// ── Component template authoring (added 2026-04-29) ──────────────────────────
+
+static USCS_Node* FindSCSNodeByVar(USimpleConstructionScript* SCS, FName VarName)
+{
+	if (!SCS || VarName.IsNone()) return nullptr;
+	for (USCS_Node* Node : SCS->GetAllNodes())
+	{
+		if (Node && Node->GetVariableName() == VarName)
+		{
+			return Node;
+		}
+	}
+	return nullptr;
+}
+
+bool UNodeAuthoringLibrary::PromoteComponentToRoot(UBlueprint* Blueprint, FName VariableName)
+{
+	if (!Blueprint || !Blueprint->SimpleConstructionScript || VariableName.IsNone())
+	{
+		return false;
+	}
+
+	USimpleConstructionScript* SCS = Blueprint->SimpleConstructionScript;
+	USCS_Node* Target = FindSCSNodeByVar(SCS, VariableName);
+	if (!Target) return false;
+
+	// Already root? No-op success.
+	if (SCS->GetDefaultSceneRootNode() == Target)
+	{
+		// If GetRootNodes already contains Target as a top-level, we're fine.
+		const TArray<USCS_Node*>& Roots = SCS->GetRootNodes();
+		if (Roots.Contains(Target)) return true;
+	}
+
+	if (!Target->ComponentTemplate || !Target->ComponentTemplate->IsA(USceneComponent::StaticClass()))
+	{
+		// Only scene components can be roots.
+		return false;
+	}
+
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "PromoteRoot", "Promote Component To Root"));
+	Blueprint->Modify();
+	SCS->Modify();
+	Target->Modify();
+
+	// 1. Detach Target from any LOCAL parent in this SCS (sibling-of-root case).
+	//    bRemoveFromAllNodes=false keeps the node alive in SCS->AllNodes.
+	for (USCS_Node* Parent : SCS->GetAllNodes())
+	{
+		if (Parent && Parent != Target && Parent->GetChildNodes().Contains(Target))
+		{
+			Parent->RemoveChildNode(Target, /*bRemoveFromAllNodes=*/false);
+			break;
+		}
+	}
+
+	// 2. Clear inherited-parent linkage. ParentComponentOrVariableName is the
+	//    field that says "I'm parented to an inherited component on a parent BP
+	//    class" (e.g. inherited DefaultSceneRoot from BP_InteractableBase).
+	//    Clearing it makes Target a true local scene root that overrides the
+	//    inherited chain at instantiation. This is the editor's drag-to-top
+	//    behavior when the existing root is inherited.
+	Target->ParentComponentOrVariableName = NAME_None;
+	Target->bIsParentComponentNative = false;
+	Target->ParentComponentOwnerClassName = NAME_None;
+
+	// 3. Move children off any LOCAL DefaultSceneRoot to Target (only relevant
+	//    when DefaultRoot is in THIS SCS, not inherited).
+	USCS_Node* DefaultRoot = SCS->GetDefaultSceneRootNode();
+	const bool bDefaultRootIsLocal = DefaultRoot && SCS->GetAllNodes().Contains(DefaultRoot);
+	if (bDefaultRootIsLocal && DefaultRoot != Target)
+	{
+		TArray<USCS_Node*> Children = DefaultRoot->GetChildNodes();
+		for (USCS_Node* Child : Children)
+		{
+			if (Child && Child != Target)
+			{
+				DefaultRoot->RemoveChildNode(Child, /*bRemoveFromAllNodes=*/false);
+				Target->AddChildNode(Child, /*bAddToAllNodes=*/true);
+			}
+		}
+	}
+
+	// 4. Make sure Target is in SCS->RootNodes.
+	{
+		const TArray<USCS_Node*>& Roots = SCS->GetRootNodes();
+		if (!Roots.Contains(Target))
+		{
+			SCS->AddNode(Target);
+		}
+	}
+
+	// 5. Only remove DefaultRoot if it's local to this SCS. Inherited roots
+	//    can't be removed (they live in a parent class's SCS).
+	if (bDefaultRootIsLocal && DefaultRoot != Target)
+	{
+		SCS->RemoveNode(DefaultRoot, /*bValidateSceneRootNodes=*/false);
+	}
+
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	return true;
+}
+
+bool UNodeAuthoringLibrary::SetStaticMeshComponentDefaults(
+	UBlueprint* Blueprint,
+	FName VariableName,
+	UStaticMesh* Mesh,
+	bool bSimulatePhysics,
+	bool bNotifyRigidBodyCollision,
+	float MassKg,
+	FName CollisionProfile,
+	bool bGenerateOverlapEvents)
+{
+	if (!Blueprint || !Blueprint->SimpleConstructionScript || VariableName.IsNone())
+	{
+		return false;
+	}
+
+	USimpleConstructionScript* SCS = Blueprint->SimpleConstructionScript;
+	USCS_Node* Target = FindSCSNodeByVar(SCS, VariableName);
+	if (!Target) return false;
+
+	UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(Target->ComponentTemplate);
+	if (!SMC) return false;
+
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "SetSMCDefaults", "Set Static Mesh Component Defaults"));
+	SMC->Modify();
+
+	if (Mesh)
+	{
+		SMC->SetStaticMesh(Mesh);
+	}
+
+	// BodyInstance handles physics flags and mass overrides
+	FBodyInstance& Body = SMC->BodyInstance;
+	Body.bSimulatePhysics = bSimulatePhysics;
+	Body.bNotifyRigidBodyCollision = bNotifyRigidBodyCollision;
+	if (MassKg > 0.0f)
+	{
+		Body.SetMassOverride(MassKg, /*bNewOverrideMass=*/true);
+	}
+	if (!CollisionProfile.IsNone())
+	{
+		Body.SetCollisionProfileName(CollisionProfile);
+	}
+
+	SMC->SetGenerateOverlapEvents(bGenerateOverlapEvents);
+
+	FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+	return true;
+}
+
+FString UNodeAuthoringLibrary::BindComponentEvent(
+	UEdGraph* Graph,
+	FName ComponentVarName,
+	FName DelegateName,
+	int32 X,
+	int32 Y)
+{
+	if (!Graph || ComponentVarName.IsNone() || DelegateName.IsNone()) return FString();
+
+	UBlueprint* BP = FBlueprintEditorUtils::FindBlueprintForGraph(Graph);
+	if (!BP || !BP->GeneratedClass) return FString();
+
+	// Find the component property on the BP's generated class hierarchy
+	FObjectProperty* CompProp = nullptr;
+	for (UClass* Cls = BP->GeneratedClass; Cls; Cls = Cls->GetSuperClass())
+	{
+		FObjectProperty* P = FindFProperty<FObjectProperty>(Cls, ComponentVarName);
+		if (P && P->PropertyClass && P->PropertyClass->IsChildOf(UActorComponent::StaticClass()))
+		{
+			CompProp = P;
+			break;
+		}
+	}
+	if (!CompProp) return FString();
+
+	UClass* ComponentClass = CompProp->PropertyClass;
+
+	// Find the multicast delegate property on the component class
+	FMulticastDelegateProperty* DelegateProp =
+		FindFProperty<FMulticastDelegateProperty>(ComponentClass, DelegateName);
+	if (!DelegateProp) return FString();
+
+	const FScopedTransaction Tx(NSLOCTEXT("NodeAuthoring", "BindCompEvent", "Bind Component Event"));
+	Graph->Modify();
+
+	UK2Node_ComponentBoundEvent* NewNode = NewObject<UK2Node_ComponentBoundEvent>(
+		Graph, UK2Node_ComponentBoundEvent::StaticClass(), NAME_None, RF_Transactional);
+	if (!NewNode) return FString();
+
+	NewNode->NodePosX = X;
+	NewNode->NodePosY = Y;
+	NewNode->InitializeComponentBoundEventParams(CompProp, DelegateProp);
+
+	Graph->AddNode(NewNode, /*bFromUI=*/false, /*bSelectNewNode=*/false);
+	NewNode->CreateNewGuid();
+	NewNode->PostPlacedNewNode();
+	NewNode->AllocateDefaultPins();
+	NewNode->NodeConnectionListChanged();
+
+	FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
+
+	return NewNode->GetName();
 }
